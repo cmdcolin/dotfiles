@@ -6,6 +6,15 @@
   types be inferred
 - Nest ifs or use ternaries instead of early returns
 
+## Tests
+
+- Several agents often share this machine, so keep test and typecheck runs
+  small
+- While iterating, run only the tests for the files you touched, or the repo's
+  changed-files mode (e.g. `vitest --changed main`)
+- Run the full suite and typecheck once, at the end, before handing work back
+- In a subagent brief, repeat this rule
+
 ## Writing
 
 - Use bullet lists, not numbered ones, in markdown and tests

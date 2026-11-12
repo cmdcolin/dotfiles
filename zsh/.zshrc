@@ -63,6 +63,10 @@ fi
 
 alias claude2='CLAUDE_CONFIG_DIR=~/.claude2 claude'
 alias claude3='CLAUDE_CONFIG_DIR=~/.claude3 claude'
+alias c="claude"
+alias c2="claude2"
+alias c3="claude3"
+alias gp="git push"
 alias ll="ls -l"
 alias qq="exit"
 alias ee="cargo run"
