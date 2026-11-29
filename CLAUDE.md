@@ -26,8 +26,9 @@ relative path — so `zsh/.zshrc` becomes `~/.zshrc` and
   per-host config variants.
 - **Backups**: Existing real files in `$HOME` are moved to `.bak` first.
 - **Cleanup**: Dangling `$HOME` symlinks pointing into this repo are removed.
-- Per-machine settings that shouldn't be committed go in `~/.zshrc.local`, which
-  `.zshrc` sources if present.
+- Per-machine settings that shouldn't be committed go in `~/.zshrc.local` and
+  `~/.gitconfig.local`, which `.zshrc` and `.gitconfig` load last if present
+  (e.g. `gpgsign = false` on a server without the signing key).
 
 ## Installation
 

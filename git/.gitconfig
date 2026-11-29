@@ -42,3 +42,6 @@
   b = branch -vv
   p = push
   pl = pull
+
+[include]
+  path = ~/.gitconfig.local

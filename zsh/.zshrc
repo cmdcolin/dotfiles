@@ -1,5 +1,11 @@
 [[ $- != *i* ]] && return
 
+# Unique entries, so re-sourcing (zz) moves a dir to the front instead of
+# stacking duplicates.
+typeset -U path
+
+path=("$HOME/.local/bin" $path)
+
 # Reuse a detached default-named session before starting another, so closed
 # terminals don't pile up sessions. Named ones (dispatch, worktrees) are left be.
 if command -v tmux &>/dev/null && [[ -z "$TMUX" ]]; then
@@ -92,12 +98,6 @@ vpv() {
 
 # Resize video to percentage of original (default 50%).
 res() { local scale="${2:-50}"; ffmpeg -i "$1" -vf "scale=iw*${scale}/100:ih*${scale}/100" "${1%.*}_${scale}.${1##*.}"; }
-
-# Unique entries, so re-sourcing (zz) moves a dir to the front instead of
-# stacking duplicates.
-typeset -U path
-
-path=("$HOME/.local/bin" $path)
 
 # pnpm provides the global node (`pnpm runtime set node <major> -g`).
 if [[ "$OSTYPE" == "darwin"* ]]; then
