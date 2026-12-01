@@ -33,48 +33,51 @@ fi
 for cfg in "$HOME"/.claude "$HOME"/.claude[0-9]; do
   [ -d "$cfg" ] || continue
   settings="$cfg/settings.json"
-  [ -f "$settings" ] || {
-    echo "skip $cfg (no settings.json)"
-    continue
-  }
 
   echo "=== $cfg ==="
   # Per-profile copies from before the statusline moved to ~/.local.
   [ -n "$DRY" ] || rm -f "$cfg/bin/statusline" "$cfg/statusline.cjs" "$cfg/refresh.sh"
 
-  BASE="$BASE" CMD="$cmd" SETTINGS="$settings" DRY="$DRY" python3 - <<'PY'
+  BASE="$BASE" CMD="$cmd" SETTINGS="$settings" DRY="$DRY" python3 - <<'PY' || echo "  failed, $settings left as it was"
 import json, os, shutil, sys
 
 base = json.load(open(os.environ["BASE"]))
 path = os.environ["SETTINGS"]
-cur = json.load(open(path))
+fresh = not os.path.exists(path)
+cur = {} if fresh else json.load(open(path))
 new = dict(cur)
+if fresh:
+    base = {"hooks": base["hooks"]}
+
+
+def wirings(entry):
+    return {(entry.get("matcher"), h.get("command")) for h in entry.get("hooks") or []}
+
 
 # The base wins for what it defines; enabledPlugins merges key by key so a
 # plugin enabled in one profile only is still turned off, not dropped. Hooks are
 # added to whatever a profile already has.
 for k, v in base.items():
     if k == "enabledPlugins":
-        merged = dict(cur.get(k, {}))
+        merged = dict(cur.get(k) or {})
         merged.update(v)
         new[k] = merged
     elif k == "hooks":
-        merged = dict(cur.get(k, {}))
+        merged = dict(cur.get(k) or {})
         for event, entries in v.items():
-            existing = merged.get(event, [])
-            commands = {h.get("command") for e in existing for h in e["hooks"]}
-            merged[event] = existing + [
-                e for e in entries if not commands & {h["command"] for h in e["hooks"]}
-            ]
+            existing = merged.get(event) or []
+            installed = {wiring for e in existing for wiring in wirings(e)}
+            merged[event] = existing + [e for e in entries if not wirings(e) & installed]
         new[k] = merged
     else:
         new[k] = v
 
-new["statusLine"] = {
-    "type": "command",
-    "command": os.environ["CMD"],
-    "refreshInterval": 30,
-}
+if not fresh:
+    new["statusLine"] = {
+        "type": "command",
+        "command": os.environ["CMD"],
+        "refreshInterval": 30,
+    }
 
 changes = [k for k in sorted(set(cur) | set(new)) if cur.get(k) != new.get(k)]
 if not changes:
@@ -88,11 +91,12 @@ if os.environ["DRY"]:
     print("  (dry run, not written)")
     sys.exit(0)
 
-shutil.copy2(path, path + ".bak")
+if not fresh:
+    shutil.copy2(path, path + ".bak")
 with open(path, "w") as f:
     json.dump(new, f, indent=2)
     f.write("\n")
-print(f"  written (backup at {os.path.basename(path)}.bak)")
+print("  written" if fresh else f"  written (backup at {os.path.basename(path)}.bak)")
 PY
 done
 

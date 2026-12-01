@@ -266,14 +266,14 @@ link_dotfiles() {
 }
 
 # Profiles only exist once Claude has been run, so on a fresh machine this
-# writes no settings and wants a re-run afterwards.
+# writes the hooks alone and wants a re-run afterwards for the rest.
 setup_claude_profiles() {
   log_info "Setting up Claude profiles and statusline..."
   if ! command -v python3 &>/dev/null; then
     log_error "python3 not found. Skipping Claude profile sync."
     return 1
   fi
-  "$DOTFILES_DIR/claude/sync-profiles.sh"
+  "$DOTFILES_DIR/claude/sync-profiles.sh" || return 1
   log_success "Claude profiles synced."
 }
 
