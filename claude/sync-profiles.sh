@@ -51,11 +51,21 @@ cur = json.load(open(path))
 new = dict(cur)
 
 # The base wins for what it defines; enabledPlugins merges key by key so a
-# plugin enabled in one profile only is still turned off, not dropped.
+# plugin enabled in one profile only is still turned off, not dropped. Hooks are
+# added to whatever a profile already has.
 for k, v in base.items():
     if k == "enabledPlugins":
         merged = dict(cur.get(k, {}))
         merged.update(v)
+        new[k] = merged
+    elif k == "hooks":
+        merged = dict(cur.get(k, {}))
+        for event, entries in v.items():
+            existing = merged.get(event, [])
+            commands = {h.get("command") for e in existing for h in e["hooks"]}
+            merged[event] = existing + [
+                e for e in entries if not commands & {h["command"] for h in e["hooks"]}
+            ]
         new[k] = merged
     else:
         new[k] = v
