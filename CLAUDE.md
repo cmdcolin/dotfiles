@@ -8,6 +8,9 @@ runs it. Per-machine settings go in `~/.zshrc.local` and `~/.gitconfig.local`.
 - **Branch on OS in `.tmux.conf` with `if-shell 'uname -s | grep -q Darwin'`**,
   never `%if "#{==:#(uname -s),Darwin}"`: `#()` is empty during config parsing,
   so that form takes the else branch.
+- **`git/.gitconfig` must parse under ada's git 2.34**: git dies reading a
+  value it does not know, and a later `~/.gitconfig.local` cannot override it.
+  Put a newer-git value (`zdiff3`) in the local file instead.
 - `statusline/` is built, so `link.sh` skips it: `claude/sync-profiles.sh`
   builds it into `~/.local/bin` and points every `~/.claude*` profile's
   settings.json at it.
