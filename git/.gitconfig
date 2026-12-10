@@ -11,7 +11,7 @@
 [fetch]
   prune = true
 [merge]
-  conflictStyle = zdiff3
+  conflictStyle = diff3
 [diff]
   algorithm = histogram
 [push]
