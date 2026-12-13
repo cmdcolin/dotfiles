@@ -23,3 +23,8 @@
 
 - I open PRs myself
 - Work on a short-lived worktree branch that lands on main as a fast-forward
+
+## Subagents
+
+- Launch subagents on sonnet for searches, file reads and mechanical edits;
+  keep opus or fable for design, review and hard debugging

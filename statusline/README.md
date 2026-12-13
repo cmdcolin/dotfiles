@@ -63,9 +63,9 @@ render, and everything else is unaffected.
   `Fable 5.1` is `F5.1`. A name not shaped "word, space, digit" shows as sent.
 - **session name** — the harness's name for the session, also the address
   other sessions message it by (`SendMessage`). The harness generates it from
-  the task (`Hazelnut JBrowse2 config simplification`) unless renamed. Bold,
-  and cut at the last word boundary within 40 characters, since names run to
-  65. Absent when the payload has no `session_name`.
+  the task (`Hazelnut JBrowse2 config simplification`) unless renamed. Bold, and
+  never shortened, so what you read is an exact address. Absent when the
+  payload has no `session_name`.
 - **worktree** — basename of the directory holding `.git` (dir or file),
   walking up from `cwd`. For a linked worktree (e.g.
   `.claude/worktrees/foo`) this is `foo`, not the main repo's name — the same
@@ -106,15 +106,14 @@ already reads `.git/HEAD` for that.
 cargo build --release && ./test.sh
 ```
 
-62 cases over synthesised payloads. Asserts the Rust and Node builds render
+59 cases over synthesised payloads. Asserts the Rust and Node builds render
 byte-identically, and covers what is easy to get wrong: the context ceiling
 taken from the payload rather than sniffed, output counted toward the window, a
 zero size that would divide by zero, both burn-rate boundaries, a cache block
 that is absent and one already expired, the usage windows either side of their
 threshold and past their reset, git branch resolution (a nested subdirectory, a
 linked worktree's `gitdir:` redirect, detached HEAD, no repo at all), and the
-session name — at the limit, cut at a word boundary, one word too long to cut
-there, multi-byte characters counted as one, and absent. A `want` prefixed with
+session name — a long one kept whole, and absent. A `want` prefixed with
 `!` asserts absence instead.
 
 `test.sh` pins `CLAUDE_CONFIG_DIR` at a fixture directory, so the suite never

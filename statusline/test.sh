@@ -134,16 +134,13 @@ check "worktree linked" "worktree" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/w
 check "no worktree name" "!repo" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/nogit")"
 
 # The harness's own name for the session, auto-generated from the task, sent
-# as session_name. Long names are cut so the fields after them stay visible.
+# as session_name. Shown whole, since it is the address SendMessage takes.
 named_payload() { # session_name
   printf '{"model":{"id":"%s","display_name":"%s"},"cost":{"total_cost_usd":1},"cwd":"%s","session_name":"%s"}' \
     "$O" "$D" "$FIX/repo" "$1"
 }
 check "session name" "claude-test · Dog popgen analysis · repo ·" "$(named_payload 'Dog popgen analysis')"
-check "session name at limit" "· Forty characters exactly, counted twice! ·" "$(named_payload 'Forty characters exactly, counted twice!')"
-check "truncated at word" "· MultiwaySyntenyDisplay performance and… ·" "$(named_payload 'MultiwaySyntenyDisplay performance and functionality improvements')"
-check "one long word cut" "· Pneumonoultramicroscopicsilicovolcanoco… ·" "$(named_payload 'Pneumonoultramicroscopicsilicovolcanoconiosis')"
-check "truncation counts chars" "· Ünïcödé ñåmé wïth äccénts ånd möré plus… ·" "$(named_payload 'Ünïcödé ñåmé wïth äccénts ånd möré plus ëxtra')"
+check "long name kept whole" "· MultiwaySyntenyDisplay performance and functionality improvements ·" "$(named_payload 'MultiwaySyntenyDisplay performance and functionality improvements')"
 check "fast mode" "· fast ·" '{"model":{"display_name":"Opus 5.5"},"fast_mode":true,"cost":{"total_cost_usd":1}}'
 check "fast mode off" "!fast" '{"model":{"display_name":"Opus 5.5"},"fast_mode":false,"cost":{"total_cost_usd":1}}'
 check "no session name" "claude-test · repo ·" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo")"

@@ -14,10 +14,6 @@ use std::path::{Path, PathBuf};
 /// matters.
 const USAGE_SHOW_AT_PCT: i64 = 50;
 
-/// Auto-generated session names run to 60+ characters; past this they crowd
-/// out the fields that change.
-const NAME_MAX_CHARS: usize = 40;
-
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
 const RED: &str = "31";
@@ -175,21 +171,6 @@ fn short_model(name: &str) -> String {
     }
 }
 
-/// Cuts at the last word boundary that fits, or mid-word when one word alone
-/// overflows.
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let window: String = text.chars().take(max).collect();
-        let head = match window.rfind(char::is_whitespace) {
-            Some(space) => window[..space].to_string(),
-            None => window.chars().take(max - 1).collect(),
-        };
-        format!("{}…", head.trim_end())
-    }
-}
-
 /// One plan window: percentage plus a countdown to its reset.
 fn usage_segment(limits: &Value, key: &str, label: &str) -> Option<String> {
     let window = limits.get(key)?;
@@ -222,7 +203,7 @@ fn main() {
     }
 
     if let Some(name) = data.get("session_name").and_then(Value::as_str) {
-        parts.push(paint(BOLD, &truncate(name, NAME_MAX_CHARS)));
+        parts.push(paint(BOLD, name));
     }
 
     let cwd = data.get("cwd").and_then(Value::as_str);

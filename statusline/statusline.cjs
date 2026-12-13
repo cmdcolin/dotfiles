@@ -18,9 +18,6 @@ const dim = text => paint(2, text)
 // matters.
 const USAGE_SHOW_AT_PCT = 50
 
-// Auto-generated session names run to 60+ characters; past this they crowd out
-// the fields that change.
-const NAME_MAX_CHARS = 40
 
 // The shared scale for anything measured as a percentage of a ceiling.
 const heat = pct => (pct >= 85 ? 31 : pct >= 65 ? 33 : 32)
@@ -131,17 +128,6 @@ function shortModel(name) {
   return name.replace(/^([A-Za-z])[A-Za-z]* (?=\d)/, '$1')
 }
 
-// Cuts at the last word boundary that fits, or mid-word when one word alone
-// overflows.
-function truncate(text, max) {
-  const chars = Array.from(text)
-  if (chars.length <= max) return text
-  const window = chars.slice(0, max).join('')
-  const space = window.search(/\s\S*$/)
-  const head = space >= 0 ? window.slice(0, space) : chars.slice(0, max - 1).join('')
-  return `${head.trimEnd()}…`
-}
-
 // One plan window: percentage plus a countdown to its reset.
 function usageSegment(limits, key, label) {
   const window = limits[key]
@@ -162,7 +148,7 @@ const parts = []
 const profile = profileLabel()
 if (profile) parts.push(dim(profile))
 
-if (typeof data.session_name === 'string') parts.push(paint(1, truncate(data.session_name, NAME_MAX_CHARS)))
+if (typeof data.session_name === 'string') parts.push(paint(1, data.session_name))
 
 const worktree = data.cwd ? worktreeName(data.cwd) : null
 if (worktree) parts.push(paint(34, worktree))
