@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Minimal Claude Code statusline.
 //
-// Everything but the profile label, the peer name and the git branch comes
-// straight out of the JSON the harness writes to stdin — token counts, cache
+// Everything but the profile label and the git branch comes straight out of
+// the JSON the harness writes to stdin — session name, token counts, cache
 // expiry and rate-limit windows included. Dependency-free; kept byte-identical
 // to the Rust build, which test.sh enforces.
 
@@ -17,6 +17,10 @@ const dim = text => paint(2, text)
 // Below this a rate-limit window is not worth the width; it is the tail that
 // matters.
 const USAGE_SHOW_AT_PCT = 50
+
+// Auto-generated session names run to 60+ characters; past this they crowd out
+// the fields that change.
+const NAME_MAX_CHARS = 40
 
 // The shared scale for anything measured as a percentage of a ceiling.
 const heat = pct => (pct >= 85 ? 31 : pct >= 65 ? 33 : 32)
@@ -127,32 +131,15 @@ function shortModel(name) {
   return name.replace(/^([A-Za-z])[A-Za-z]* (?=\d)/, '$1')
 }
 
-// The name peers address this session by (SendMessage), from the registry the
-// harness keeps at $CLAUDE_CONFIG_DIR/sessions/<pid>.json. Ours is the entry
-// whose sessionId matches; a handful of small files, so the scan costs less
-// than resolving which pid is the harness's.
-function sessionName(sessionId) {
-  const dir = path.join(configDir(), 'sessions')
-  let files
-  try {
-    files = fs.readdirSync(dir)
-  } catch {
-    return null
-  }
-  for (const file of files) {
-    if (file.endsWith('.json')) {
-      let entry
-      try {
-        entry = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
-      } catch {
-        continue
-      }
-      if (entry && entry.sessionId === sessionId) {
-        return typeof entry.name === 'string' ? entry.name : null
-      }
-    }
-  }
-  return null
+// Cuts at the last word boundary that fits, or mid-word when one word alone
+// overflows.
+function truncate(text, max) {
+  const chars = Array.from(text)
+  if (chars.length <= max) return text
+  const window = chars.slice(0, max).join('')
+  const space = window.search(/\s\S*$/)
+  const head = space >= 0 ? window.slice(0, space) : chars.slice(0, max - 1).join('')
+  return `${head.trimEnd()}…`
 }
 
 // One plan window: percentage plus a countdown to its reset.
@@ -175,21 +162,14 @@ const parts = []
 const profile = profileLabel()
 if (profile) parts.push(dim(profile))
 
+if (typeof data.session_name === 'string') parts.push(paint(1, truncate(data.session_name, NAME_MAX_CHARS)))
+
 const worktree = data.cwd ? worktreeName(data.cwd) : null
-// The peer name already opens with the project basename ("dotfiles-4f"), so it
-// stands in for the worktree field rather than repeating it.
-const peer = data.session_id ? sessionName(data.session_id) : null
-const coversWorktree =
-  peer !== null &&
-  worktree !== null &&
-  peer.startsWith(worktree) &&
-  (peer.length === worktree.length || peer[worktree.length] === '-')
-if (worktree && !coversWorktree) parts.push(paint(34, worktree))
-if (peer) parts.push(paint(34, peer))
+if (worktree) parts.push(paint(34, worktree))
 
 const branch = data.cwd ? gitBranch(data.cwd) : null
-const repeatsBranch = (name) => name && (branch === name || branch.endsWith(`-${name}`))
-if (branch && !repeatsBranch(peer) && !repeatsBranch(worktree)) parts.push(paint(35, branch))
+const repeatsWorktree = worktree && (branch === worktree || (branch && branch.endsWith(`-${worktree}`)))
+if (branch && !repeatsWorktree) parts.push(paint(35, branch))
 
 // Model — trim the verbose "(1M context)" suffix the harness sends.
 const model = (data.model && data.model.display_name) || (data.model && data.model.id)
@@ -197,6 +177,8 @@ if (model) {
   const base = model.replace(/ \(1M context\)$/, '')
   parts.push(paint(36, shortModel(base) + (base === model ? '' : ' 1M')))
 }
+
+if (data.fast_mode === true) parts.push(paint(33, 'fast'))
 
 const effortLevel = data.effort && data.effort.level
 if (typeof effortLevel === 'string') {

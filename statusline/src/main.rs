@@ -1,8 +1,8 @@
 //! Minimal Claude Code statusline.
 //!
-//! Everything but the profile label, the peer name and the git branch comes
-//! straight out of the JSON the harness writes to stdin — token counts, cache
-//! expiry and rate-limit windows included. The three exceptions are cheap file
+//! Everything but the profile label and the git branch comes straight out of
+//! the JSON the harness writes to stdin — session name, token counts, cache
+//! expiry and rate-limit windows included. The two exceptions are cheap file
 //! reads, so a render is a JSON parse and a handful of `stat` calls.
 
 use chrono::Utc;
@@ -14,12 +14,17 @@ use std::path::{Path, PathBuf};
 /// matters.
 const USAGE_SHOW_AT_PCT: i64 = 50;
 
+/// Auto-generated session names run to 60+ characters; past this they crowd
+/// out the fields that change.
+const NAME_MAX_CHARS: usize = 40;
+
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
 const RED: &str = "31";
 const CYAN: &str = "36";
 const MAGENTA: &str = "35";
 const BLUE: &str = "34";
+const BOLD: &str = "1";
 
 fn paint(code: &str, text: &str) -> String {
     format!("\x1b[{code}m{text}\x1b[0m")
@@ -170,19 +175,19 @@ fn short_model(name: &str) -> String {
     }
 }
 
-/// The name peers address this session by (`SendMessage`), from the registry
-/// the harness keeps at `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`. Ours is the
-/// entry whose `sessionId` matches; a handful of small files, so the scan
-/// costs less than resolving which pid is the harness's.
-fn session_name(session_id: &str) -> Option<String> {
-    std::fs::read_dir(config_dir().join("sessions"))
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
-        .find(|entry| entry.get("sessionId").and_then(Value::as_str) == Some(session_id))
-        .and_then(|entry| entry.get("name").and_then(Value::as_str).map(String::from))
+/// Cuts at the last word boundary that fits, or mid-word when one word alone
+/// overflows.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let window: String = text.chars().take(max).collect();
+        let head = match window.rfind(char::is_whitespace) {
+            Some(space) => window[..space].to_string(),
+            None => window.chars().take(max - 1).collect(),
+        };
+        format!("{}…", head.trim_end())
+    }
 }
 
 /// One plan window: percentage plus a countdown to its reset.
@@ -216,30 +221,21 @@ fn main() {
         parts.push(dim(&profile));
     }
 
+    if let Some(name) = data.get("session_name").and_then(Value::as_str) {
+        parts.push(paint(BOLD, &truncate(name, NAME_MAX_CHARS)));
+    }
+
     let cwd = data.get("cwd").and_then(Value::as_str);
     let worktree = cwd.and_then(worktree_name);
-    // The peer name already opens with the project basename ("dotfiles-4f"),
-    // so it stands in for the worktree field rather than repeating it.
-    let peer = data
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(session_name);
-    let covers_worktree = |name: &String, worktree: &String| {
-        name.strip_prefix(worktree.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-    };
     if let Some(worktree) = &worktree {
-        if !peer.as_ref().is_some_and(|name| covers_worktree(name, worktree)) {
-            parts.push(paint(BLUE, worktree));
-        }
-    }
-    if let Some(name) = &peer {
-        parts.push(paint(BLUE, name));
+        parts.push(paint(BLUE, worktree));
     }
 
     if let Some(branch) = cwd.and_then(git_branch) {
-        let repeats = |name: &String| branch == *name || branch.ends_with(&format!("-{name}"));
-        if !peer.iter().chain(worktree.iter()).any(repeats) {
+        let repeats = worktree
+            .as_ref()
+            .is_some_and(|name| branch == *name || branch.ends_with(&format!("-{name}")));
+        if !repeats {
             parts.push(paint(MAGENTA, &branch));
         }
     }
@@ -255,6 +251,10 @@ fn main() {
             None => short_model(model),
         };
         parts.push(paint(CYAN, &label));
+    }
+
+    if data.get("fast_mode").and_then(Value::as_bool) == Some(true) {
+        parts.push(paint(YELLOW, "fast"));
     }
 
     if let Some(level) = data.pointer("/effort/level").and_then(Value::as_str) {

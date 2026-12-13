@@ -82,18 +82,6 @@ mkdir -p "$FIX/repo/.git/worktrees/feature" "$FIX/worktree"
 printf 'ref: refs/heads/feature-branch\n' >"$FIX/repo/.git/worktrees/feature/HEAD"
 printf 'gitdir: %s/repo/.git/worktrees/feature\n' "$FIX" >"$FIX/worktree/.git"
 
-# session registry: the harness writes one <pid>.json per live session, and the
-# peer name in it is the address SendMessage uses.
-mkdir -p "$CLAUDE_CONFIG_DIR/sessions"
-session_entry() { # <pid> <sessionId> <name>
-  printf '{"pid":%s,"sessionId":"%s","name":"%s","cwd":"%s"}' "$1" "$2" "$3" "$FIX/repo" \
-    >"$CLAUDE_CONFIG_DIR/sessions/$1.json"
-}
-session_entry 111 aaaa-1111 repo-4f
-session_entry 222 bbbb-2222 reviewer
-# a stray non-json file in the dir must not derail the scan
-printf 'not json\n' >"$CLAUDE_CONFIG_DIR/sessions/111.key"
-
 # --- context window -------------------------------------------------------
 O='claude-opus-5[1m]'
 D='Opus 5 (1M context)'
@@ -139,23 +127,26 @@ check "cache expired" "cache expired" "$(payload "$O" "$D" 50000 $M 1 "" -5)"
 # Absent before the session has written a cache block: no field, no placeholder.
 check "cache absent" "!59m" "$(payload "$O" "$D" 50000 $M 1)"
 
-# --- worktree + peer name -------------------------------------------------
+# --- worktree + session name ----------------------------------------------
 check "worktree name" "repo" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo")"
 check "worktree nested" "repo" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo/sub/sub2")"
 check "worktree linked" "worktree" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/worktree")"
 check "no worktree name" "!repo" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/nogit")"
 
-# The address other sessions message this one by. It opens with the project
-# basename, so it replaces the worktree field instead of repeating it.
-peer_payload() { # sessionId
-  printf '{"model":{"id":"%s","display_name":"%s"},"cost":{"total_cost_usd":1},"cwd":"%s","session_id":"%s"}' \
+# The harness's own name for the session, auto-generated from the task, sent
+# as session_name. Long names are cut so the fields after them stay visible.
+named_payload() { # session_name
+  printf '{"model":{"id":"%s","display_name":"%s"},"cost":{"total_cost_usd":1},"cwd":"%s","session_name":"%s"}' \
     "$O" "$D" "$FIX/repo" "$1"
 }
-check "peer name" "claude-test · repo-4f ·" "$(peer_payload aaaa-1111)"
-check "peer name absorbs wt" "!repo · repo-4f" "$(peer_payload aaaa-1111)"
-check "renamed peer keeps wt" "repo · reviewer ·" "$(peer_payload bbbb-2222)"
-check "unknown session id" "claude-test · repo ·" "$(peer_payload cccc-3333)"
-check "no session id" "claude-test · repo ·" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo")"
+check "session name" "claude-test · Dog popgen analysis · repo ·" "$(named_payload 'Dog popgen analysis')"
+check "session name at limit" "· Forty characters exactly, counted twice! ·" "$(named_payload 'Forty characters exactly, counted twice!')"
+check "truncated at word" "· MultiwaySyntenyDisplay performance and… ·" "$(named_payload 'MultiwaySyntenyDisplay performance and functionality improvements')"
+check "one long word cut" "· Pneumonoultramicroscopicsilicovolcanoco… ·" "$(named_payload 'Pneumonoultramicroscopicsilicovolcanoconiosis')"
+check "truncation counts chars" "· Ünïcödé ñåmé wïth äccénts ånd möré plus… ·" "$(named_payload 'Ünïcödé ñåmé wïth äccénts ånd möré plus ëxtra')"
+check "fast mode" "· fast ·" '{"model":{"display_name":"Opus 5.5"},"fast_mode":true,"cost":{"total_cost_usd":1}}'
+check "fast mode off" "!fast" '{"model":{"display_name":"Opus 5.5"},"fast_mode":false,"cost":{"total_cost_usd":1}}'
+check "no session name" "claude-test · repo ·" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo")"
 
 # --- git branch -----------------------------------------------------------
 check "git branch" "main" "$(payload "$O" "$D" 50000 $M 1 "" "" "$FIX/repo")"
