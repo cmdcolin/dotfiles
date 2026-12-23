@@ -127,3 +127,6 @@ bigdirs() {
 
 [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
 
+
+# opencode
+export PATH=/home/cdiesh/.opencode/bin:$PATH
