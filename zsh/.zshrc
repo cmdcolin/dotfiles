@@ -14,7 +14,7 @@ if command -v tmux &>/dev/null && [[ -z "$TMUX" ]]; then
   exec tmux
 fi
 
-[[ -s "${ZDOTDIR:-$HOME}/.zprezto/init.zsh" ]] && source "${ZDOTDIR:-$HOME}/.zprezto/init.zsh"
+source "${ZDOTDIR:-$HOME}/.config/zsh/base.zsh"
 
 export EDITOR="nvim"
 export GPG_TTY=$TTY
