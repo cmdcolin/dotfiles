@@ -8,3 +8,6 @@ if [[ $SHLVL -eq 1 && ! -o LOGIN && -s "${ZDOTDIR:-$HOME}/.zprofile" ]]; then
 fi
 
 [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+
+# PATH entries that non-interactive shells (ssh host cmd, agents) need too.
+[[ -f "$HOME/.zshenv.local" ]] && source "$HOME/.zshenv.local"

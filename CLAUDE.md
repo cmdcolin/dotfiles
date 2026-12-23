@@ -3,7 +3,8 @@
 `./link.sh` mirrors every dotfile under each top-level dir into `$HOME` at the
 same relative path (`claude/.claude/CLAUDE.md` becomes `~/.claude/CLAUDE.md`), so
 an edit here is live at once. `./install.sh [labserver]` sets up a machine and
-runs it. Per-machine settings go in `~/.zshrc.local` and `~/.gitconfig.local`.
+runs it. Per-machine settings go in `~/.zshrc.local`,
+`~/.zshenv.local` (PATH for non-interactive shells) and `~/.gitconfig.local`.
 
 - **Branch on OS in `.tmux.conf` with `if-shell 'uname -s | grep -q Darwin'`**,
   never `%if "#{==:#(uname -s),Darwin}"`: `#()` is empty during config parsing,
@@ -21,4 +22,4 @@ runs it. Per-machine settings go in `~/.zshrc.local` and `~/.gitconfig.local`.
   they have staged.
 - Format shell scripts with
   `find . -path ./statusline/target -prune -o -name "*.sh" -print | xargs shfmt -w -i 2`.
-  Format `.zshrc` and `.zpreztorc` by hand, since shfmt rejects zsh syntax.
+  Format the zsh files by hand, since shfmt rejects zsh syntax.

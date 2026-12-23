@@ -2,7 +2,7 @@
 set -eo pipefail
 
 DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ZPREZTO_REPO="https://github.com/sorin-ionescu/prezto.git"
+ZSH_PLUGINS_DIR="$HOME/.local/share/zsh-plugins"
 NEOVIM_SRC_DIR="$HOME/src/neovim"
 NVIM_INSTALL_PREFIX="$HOME/.local"
 FONTS_DIR="${HOME}/.local/share/fonts"
@@ -249,14 +249,14 @@ install_fonts() {
   fi
 }
 
-install_zprezto() {
-  log_info "Installing Zprezto..."
-  if [[ ! -d ~/.zprezto ]]; then
-    git clone --recursive "$ZPREZTO_REPO" ~/.zprezto
-  else
-    log_info "Zprezto already installed. Skipping."
-  fi
-  log_success "Zprezto installed."
+install_zsh_plugins() {
+  log_info "Installing zsh plugins..."
+  local name
+  for name in zsh-completions zsh-history-substring-search zsh-syntax-highlighting; do
+    [[ -d "$ZSH_PLUGINS_DIR/$name" ]] ||
+      git clone --depth 1 "https://github.com/zsh-users/$name.git" "$ZSH_PLUGINS_DIR/$name"
+  done
+  log_success "Zsh plugins installed."
 }
 
 link_dotfiles() {
@@ -300,7 +300,7 @@ main() {
   install_neovim || log_info "Continuing without Neovim."
   install_fonts
 
-  install_zprezto
+  install_zsh_plugins
   link_dotfiles
   setup_claude_profiles || log_info "Continuing without the Claude statusline."
 

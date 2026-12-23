@@ -1,8 +1,8 @@
-# Replaces the prezto framework: options, completion, keys, aliases, prompt.
-# The plugins are still read from the ~/.zprezto checkout.
+# Options, completion, keys, aliases and prompt, with no framework.
+# install.sh clones the plugins; without them everything else still works.
 
 () {
-local ext="$HOME/.zprezto/modules"
+local ext="$HOME/.local/share/zsh-plugins"
 
 # --- Options -----------------------------------------------------------------
 setopt COMBINING_CHARS INTERACTIVE_COMMENTS RC_QUOTES CORRECT
@@ -31,7 +31,7 @@ export LESS_TERMCAP_so=$'\e[00;47;30m' LESS_TERMCAP_us=$'\e[01;32m'
 bindkey -e
 setopt COMPLETE_IN_WORD ALWAYS_TO_END PATH_DIRS AUTO_MENU AUTO_LIST AUTO_PARAM_SLASH
 unsetopt MENU_COMPLETE
-[[ -d $ext/completion/external/src ]] && fpath=($ext/completion/external/src $fpath)
+[[ -d $ext/zsh-completions/src ]] && fpath=($ext/zsh-completions/src $fpath)
 
 # Scanning fpath is the slow part, so do it once a day and trust the dump (-C)
 # otherwise. After installing a new completion: rm ~/.cache/zsh/zcompdump
@@ -92,8 +92,8 @@ zle -N edit-command-line
 zle -N bracketed-paste bracketed-paste-url-magic
 zle -N self-insert url-quote-magic
 
-[[ -r $ext/history-substring-search/external/zsh-history-substring-search.zsh ]] &&
-  source $ext/history-substring-search/external/zsh-history-substring-search.zsh
+[[ -r $ext/zsh-history-substring-search/zsh-history-substring-search.zsh ]] &&
+  source $ext/zsh-history-substring-search/zsh-history-substring-search.zsh
 HISTORY_SUBSTRING_SEARCH_GLOBBING_FLAGS=i
 unset HISTORY_SUBSTRING_SEARCH_HIGHLIGHT_{FOUND,NOT_FOUND}
 
@@ -158,7 +158,7 @@ alias -- -='cd -' d='dirs -v'
 for k in {1..9}; do alias "$k=cd +$k"; done
 
 # --- Prompt ------------------------------------------------------------------
-# Looks like prezto's sorin theme. Git status runs in the background and
+# Git status runs in the background and
 # redraws when it lands, so a big or busy repo never delays the prompt.
 setopt PROMPT_SUBST
 autoload -Uz add-zsh-hook
@@ -257,7 +257,7 @@ RPROMPT='%(?:: %F{1}✘ %? %f)${VIM:+" %B%F{6}V%f%b"}${_git_prompt}'
 SPROMPT='zsh: correct %F{1}%R%f to %F{2}%r%f [nyae]? '
 
 # --- Syntax highlighting: last, since it wraps the widgets above -------------
-[[ -r $ext/syntax-highlighting/external/zsh-syntax-highlighting.zsh ]] &&
-  source $ext/syntax-highlighting/external/zsh-syntax-highlighting.zsh
+[[ -r $ext/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]] &&
+  source $ext/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 typeset -ga ZSH_HIGHLIGHT_HIGHLIGHTERS=(main)
 }

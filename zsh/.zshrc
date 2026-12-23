@@ -52,7 +52,7 @@ alias skipci='git commit --amend --no-edit -m "[skip ci] $(git log -1 --pretty=%
 alias bb="git branch --sort=-committerdate | fzf | xargs git checkout"
 
 if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-  # prezto aliases pbcopy to xclip/xsel when present. Without either
+  # base.zsh aliases pbcopy to xclip/xsel when present. Without either
   # (labserver), OSC 52 hands the text to the local terminal. `function pbcopy`
   # rather than `pbcopy()` so an existing alias can't break the parse.
   if ! command -v xclip &>/dev/null && ! command -v xsel &>/dev/null; then
