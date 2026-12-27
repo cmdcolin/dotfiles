@@ -8,6 +8,8 @@ hp -1     print once and exit
 
 Press q to quit. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
+A red "gone" marks processes whose folder was deleted, such as a dev server left
+behind by a removed worktree. They are listed even when idle; hp -p has their pids.
 """
 
 import argparse
@@ -69,6 +71,10 @@ def label(cwd):
     return os.path.basename(cwd) or '/'
 
 
+def is_gone(cwd):
+    return cwd.endswith(' (deleted)') and not cwd.startswith('/proc/')
+
+
 def shorten(name, w):
     if len(name) <= w:
         return name
@@ -121,9 +127,10 @@ def rows(old, new, secs, per_process):
     out = {}
     for key, (ticks, rss, cwd, cmd) in new.items():
         cpu = 100 * (ticks - old[key][0]) / TICKS / secs if key in old else 0
-        group = key if per_process else label(cwd)
+        gone = is_gone(cwd)
+        group = key if per_process else (label(cwd), gone)
         r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'top': (-1, 0), 'cmd': '',
-                                   'name': label(cwd), 'pid': key[0]})
+                                   'name': label(cwd), 'gone': gone, 'pid': key[0]})
         r['cpu'] += cpu
         r['rss'] += rss
         if (cpu, rss) > r['top']:
@@ -134,8 +141,11 @@ def rows(old, new, secs, per_process):
 def render(data, opts):
     width, height = shutil.get_terminal_size()
     data.sort(key=lambda r: (r['rss'], r['cpu']) if opts.memory else (r['cpu'], r['rss']), reverse=True)
-    data = data[:height - 4]
-    w = min(32, max([len(r['name']) for r in data] + [7]))
+    fits = max(1, height - 4)
+    # Leftovers are mostly idle, so they would fall off the end.
+    kept = [] if opts.processes else [r for r in data[fits:] if r['gone']][:fits // 2]
+    data = data[:fits - len(kept)] + kept
+    w = min(32, max([len(r['name']) + 5 * r['gone'] for r in data] + [7]))
     avail = int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
     # At least one core, so an idle machine does not draw full bars.
     max_cpu = max([r['cpu'] for r in data] + [100])
@@ -153,12 +163,15 @@ def render(data, opts):
         cmd = re.sub(r'[\x00-\x1f\x7f]', ' ', r['cmd'])[:max(0, width - len(head))]
         prog, space, args = cmd.partition(' ')
         idle = r['cpu'] < 5
-        name = f'{shorten(r["name"], w):<{w}}'
+        if r['gone']:
+            name = paint(f'{shorten(r["name"], w - 5) + " gone":<{w}}', RED)
+        else:
+            name = paint_name(f'{shorten(r["name"], w):<{w}}', idle)
         cpu_heat = heat(r['cpu'], 5, 100, 300)
         mem_heat = heat(r['rss'], 200 * 2**20, 2**30, 4 * 2**30)
         print(paint(f'{r["cpu"]:5.0f}', cpu_heat), paint(bar(r['cpu'] / max_cpu), cpu_heat),
               paint(f'{size(r["rss"]):>6}', mem_heat), paint(bar(r['rss'] / max_rss), mem_heat) + ' ',
-              (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + paint_name(name, idle) + ' ',
+              (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + name + ' ',
               paint(prog, DIM if idle else '') + paint(space + args, DIM))
 
 
