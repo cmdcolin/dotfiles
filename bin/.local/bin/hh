@@ -8,6 +8,7 @@ hh -1     print once and exit
 
 Press q to quit. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
+On a Mac, apps opened from the Dock show by name and Apple's services as (macOS).
 A red "gone" marks processes whose folder was deleted, such as a dev server left
 behind by a removed worktree. They are listed even when idle; hh -p has their pids.
 """
@@ -65,8 +66,6 @@ def label(cwd):
         return f'{m[1]}:{m[2]}'
     if m := re.match(r'(?:/private)?/tmp/claude-\d+/s/(\d+)', cwd):
         return f'scratch:{m[1][-6:]}'
-    if m := re.search(r'/Library/Containers/([^/]+)', cwd):
-        return m[1]  # sandboxed Mac apps all run in a folder called Data
     d = cwd
     while d not in ('/', HOME):
         if os.path.exists(f'{d}/.git'):
@@ -129,6 +128,25 @@ def run(*cmd):
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env).stdout.decode(errors='replace')
 
 
+def mac_app(cwd, comm):
+    # Apps start in / or their sandbox container, neither of which names them.
+    if cwd != '/' and '/Library/Containers/' not in cwd:
+        return None
+    if m := re.search(r'/Applications/(?:[^/]+/)*?([^/]+)\.app/', comm):
+        return m[1]
+    if cwd != '/' or re.match(r'/(System|Library/Apple|Library/Developer|usr/(bin|sbin|libexec))/', comm):
+        return '(macOS)'
+    return None
+
+
+def footprints():
+    # ps counts memory shared between processes once for each of them, which can
+    # make a service look ten times its size. top reports what each one costs.
+    units = {'B': 1, 'K': 2**10, 'M': 2**20, 'G': 2**30}
+    found = re.findall(r'^(\d+)\s+(\d+)([BKMG])', run('/usr/bin/top', '-l', '1', '-stats', 'pid,mem'), re.M)
+    return {pid: int(n) * units[unit] for pid, n, unit in found}
+
+
 def sample_mac():
     uid = str(os.getuid())
     cwds, pid = {}, None
@@ -143,6 +161,7 @@ def sample_mac():
     for line in run('/bin/ps', '-xww', '-U', uid, '-o', 'pid=,comm=').splitlines():
         pid, _, comm = line.strip().partition(' ')
         comms[pid] = comm.strip()
+    mem = footprints()
     procs = {}
     for line in run('/bin/ps', '-xww', '-U', uid, '-o', 'pid=,lstart=,time=,rss=,args=').splitlines():
         f = line.split(None, 8)
@@ -156,13 +175,16 @@ def sample_mac():
         secs = 0
         for part in f[6].split(':'):
             secs = secs * 60 + float(part)
-        try:
-            os.stat(cwd)
-        except FileNotFoundError:
-            cwd += ' (deleted)'
-        except OSError:
-            pass  # a folder macOS keeps private
-        procs[pid, ' '.join(f[1:6])] = (secs * TICKS, int(f[7]) * 1024, cwd, command(argv, comm))
+        if app := mac_app(cwd, comm):
+            cwd = f'/{app}'  # label() shows the last part
+        else:
+            try:
+                os.stat(cwd)
+            except FileNotFoundError:
+                cwd += ' (deleted)'
+            except OSError:
+                pass  # a folder macOS keeps private
+        procs[pid, ' '.join(f[1:6])] = (secs * TICKS, mem.get(pid, int(f[7]) * 1024), cwd, command(argv, comm))
     return procs
 
 
