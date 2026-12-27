@@ -26,6 +26,8 @@ for pkg in "$DOTFILES_DIR"/*/; do
     # else at the package root is tooling that belongs to the package -- setup
     # scripts, the config they read -- and mirroring it would drop it in $HOME.
     [[ "$rel" == .* ]] || continue
+    # gpg-agent.conf needs an absolute pinentry path, and this one is Linux's.
+    [[ "$rel" == .gnupg/gpg-agent.conf && "$OSTYPE" == darwin* ]] && continue
     link "$src" "$HOME/$rel"
   done < <(find "$pkg" -type f)
 done
