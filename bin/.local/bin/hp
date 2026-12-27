@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Show what is using CPU and memory, named by project instead of full path.
+
+hp        one row per project, with its busiest command
+hp -p     one row per process
+hp -m     sort by memory (works with -p)
+hp -1     print once and exit
+
+A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import time
+from functools import cache
+
+HOME = os.path.expanduser('~')
+TICKS = os.sysconf('SC_CLK_TCK')
+PAGE = os.sysconf('SC_PAGE_SIZE')
+
+
+@cache
+def label(cwd):
+    cwd = cwd.removesuffix(' (deleted)')
+    if cwd == HOME:
+        return '~'
+    if cwd.startswith('/proc/'):
+        return '(sandbox)'  # browser helpers
+    if m := re.search(r'([^/]+)/\.claude/worktrees/([^/]+)', cwd):
+        return f'{m[1]}:{m[2]}'
+    if m := re.match(r'/tmp/claude-\d+/s/(\d+)', cwd):
+        return f'scratch:{m[1][-6:]}'
+    d = cwd
+    while d not in ('/', HOME):
+        if os.path.exists(f'{d}/.git'):
+            return os.path.basename(d)
+        d = os.path.dirname(d)
+    return os.path.basename(cwd) or '/'
+
+
+def shorten(name, w):
+    if len(name) <= w:
+        return name
+    # Cut the repo, not the worktree, which is what tells two rows apart.
+    repo, colon, tree = name.partition(':')
+    keep = w - len(colon + tree) - 1
+    return f'{repo[:keep]}…{colon}{tree}' if colon and keep >= 6 else f'{name[:5]}…{name[6 - w:]}'
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read().decode(errors='replace')
+
+
+def command(pid, comm):
+    args = read(f'/proc/{pid}/cmdline').rstrip('\0').split('\0')
+    if not args[0]:
+        return comm
+    # A script says more than its interpreter's flags or the folders above it.
+    prog = os.path.basename(args[0].split(' ')[0])
+    if re.match(r'(node|python|ruby|perl|bash|zsh|sh)', prog):
+        script = next((a for a in args[1:] if re.search(r'\w\.(m?[jt]s|cjs|py|rb|pl|sh)$|/bin/', a)
+                       and not a.startswith('-')), None)
+        if script:
+            i = args.index(script)
+            return ' '.join([prog, os.path.basename(script), *args[i + 1:]])
+    return ' '.join([prog, *args[1:]])
+
+
+def sample():
+    procs = {}
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            stat = read(f'/proc/{pid}/stat')
+            comm = stat[stat.index('(') + 1:stat.rindex(')')]
+            f = stat[stat.rindex(')') + 2:].split()
+            cwd = os.readlink(f'/proc/{pid}/cwd')
+            # Start time tells a reused pid from the process that had it before.
+            procs[pid, f[19]] = (int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(pid, comm))
+        except (OSError, ValueError):
+            pass  # exited meanwhile, or another user's
+    return procs
+
+
+def size(n):
+    return f'{n / 2**30:.1f}G' if n >= 2**30 else f'{n / 2**20:.0f}M'
+
+
+def rows(old, new, secs, per_process):
+    out = {}
+    for key, (ticks, rss, cwd, cmd) in new.items():
+        cpu = 100 * (ticks - old[key][0]) / TICKS / secs if key in old else 0
+        group = key if per_process else label(cwd)
+        r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'n': 0, 'top': (-1, 0), 'cmd': '',
+                                   'name': label(cwd), 'pid': key[0]})
+        r['cpu'] += cpu
+        r['rss'] += rss
+        r['n'] += 1
+        if (cpu, rss) > r['top']:
+            r['top'], r['cmd'] = (cpu, rss), cmd
+    return list(out.values())
+
+
+def render(data, opts):
+    width, height = shutil.get_terminal_size()
+    data.sort(key=lambda r: (r['rss'], r['cpu']) if opts.memory else (r['cpu'], r['rss']), reverse=True)
+    data = data[:height - 4]
+    w = min(32, max([len(r['name']) for r in data] + [7]))
+    avail = int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
+    print(f'load {os.getloadavg()[0]:.0f} on {os.cpu_count()} cores, {size(avail)} memory free\n')
+    third = 'PID' if opts.processes else 'PROCS'
+    lines = [f'{"CPU%":>5} {"MEM":>6} {third:>8}  {"PROJECT":<{w}}  COMMAND']
+    for r in data:
+        name = shorten(r['name'], w)
+        lines.append(f'{r["cpu"]:5.0f} {size(r["rss"]):>6} {r["pid"] if opts.processes else r["n"]:>8}  {name:<{w}}  {r["cmd"]}')
+    print('\n'.join(re.sub(r'[\x00-\x1f\x7f]', ' ', line)[:width] for line in lines))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('-p', '--processes', action='store_true')
+    p.add_argument('-m', '--memory', action='store_true')
+    p.add_argument('-1', '--once', action='store_true')
+    opts = p.parse_args()
+    if not os.path.isdir('/proc/self'):
+        sys.exit('hp reads /proc, so it only runs on Linux')
+    live = sys.stdout.isatty() and not opts.once
+    old, then = sample(), time.monotonic()
+    wait = 1
+    while True:
+        time.sleep(wait)
+        new, now = sample(), time.monotonic()
+        if live:
+            print('\033[H\033[2J', end='')
+        render(rows(old, new, now - then, opts.processes), opts)
+        if not live:
+            return
+        old, then, wait = new, now, 3
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
