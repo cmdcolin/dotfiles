@@ -6,20 +6,48 @@ hp -p     one row per process
 hp -m     sort by memory (works with -p)
 hp -1     print once and exit
 
+Press q to quit. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
 """
 
 import argparse
 import os
 import re
+import select
 import shutil
 import sys
+import termios
 import time
+import tty
 from functools import cache
 
 HOME = os.path.expanduser('~')
 TICKS = os.sysconf('SC_CLK_TCK')
 PAGE = os.sysconf('SC_PAGE_SIZE')
+COLOR = sys.stdout.isatty() and not os.environ.get('NO_COLOR')
+# The terminal's own palette, so the colors follow its theme.
+DIM, BOLD, RED, GREEN, YELLOW, MAGENTA, CYAN = '2', '1', '1;31', '32', '33', '35', '36'
+
+
+def paint(text, code):
+    return f'\033[{code}m{text}\033[0m' if COLOR and code else text
+
+
+def heat(value, quiet, warm, hot):
+    return DIM if value < quiet else RED if value >= hot else YELLOW if value >= warm else ''
+
+
+def bar(share, cells=6):
+    eighths = round(min(share, 1) * cells * 8)
+    full, part = divmod(eighths, 8)
+    return ('█' * full + ' ▏▎▍▌▋▊▉'[part]).strip().ljust(cells)
+
+
+def paint_name(name, idle):
+    if idle or name.startswith(('~', '(', 'scratch:')):
+        return paint(name, DIM)
+    repo, colon, tree = name.partition(':')
+    return paint(repo, CYAN) + paint(colon, DIM) + paint(tree, MAGENTA)
 
 
 @cache
@@ -94,11 +122,10 @@ def rows(old, new, secs, per_process):
     for key, (ticks, rss, cwd, cmd) in new.items():
         cpu = 100 * (ticks - old[key][0]) / TICKS / secs if key in old else 0
         group = key if per_process else label(cwd)
-        r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'n': 0, 'top': (-1, 0), 'cmd': '',
+        r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'top': (-1, 0), 'cmd': '',
                                    'name': label(cwd), 'pid': key[0]})
         r['cpu'] += cpu
         r['rss'] += rss
-        r['n'] += 1
         if (cpu, rss) > r['top']:
             r['top'], r['cmd'] = (cpu, rss), cmd
     return list(out.values())
@@ -110,13 +137,29 @@ def render(data, opts):
     data = data[:height - 4]
     w = min(32, max([len(r['name']) for r in data] + [7]))
     avail = int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
-    print(f'load {os.getloadavg()[0]:.0f} on {os.cpu_count()} cores, {size(avail)} memory free\n')
-    third = 'PID' if opts.processes else 'PROCS'
-    lines = [f'{"CPU%":>5} {"MEM":>6} {third:>8}  {"PROJECT":<{w}}  COMMAND']
+    # At least one core, so an idle machine does not draw full bars.
+    max_cpu = max([r['cpu'] for r in data] + [100])
+    max_rss = max([r['rss'] for r in data] + [1])
+    load, cores = os.getloadavg()[0], os.cpu_count()
+    print(paint('load ', DIM) + paint(f'{load:.0f}', RED if load > 2 * cores else YELLOW if load > cores else GREEN)
+          + paint(f' on {cores} cores, ', DIM)
+          + paint(size(avail), RED if avail < 3 * 2**30 else YELLOW if avail < 6 * 2**30 else GREEN)
+          + paint(' memory free', DIM) + '\n')
+    pid_head = f'{"PID":>8}  ' if opts.processes else ''
+    head = f'{"CPU%":>5} {"":6} {"MEM":>6} {"":6}  {pid_head}{"PROJECT":<{w}}  '
+    print(paint((head + 'COMMAND')[:width], BOLD))
     for r in data:
-        name = shorten(r['name'], w)
-        lines.append(f'{r["cpu"]:5.0f} {size(r["rss"]):>6} {r["pid"] if opts.processes else r["n"]:>8}  {name:<{w}}  {r["cmd"]}')
-    print('\n'.join(re.sub(r'[\x00-\x1f\x7f]', ' ', line)[:width] for line in lines))
+        # Cut to width before painting, since escape codes have a length but no width.
+        cmd = re.sub(r'[\x00-\x1f\x7f]', ' ', r['cmd'])[:max(0, width - len(head))]
+        prog, space, args = cmd.partition(' ')
+        idle = r['cpu'] < 5
+        name = f'{shorten(r["name"], w):<{w}}'
+        cpu_heat = heat(r['cpu'], 5, 100, 300)
+        mem_heat = heat(r['rss'], 200 * 2**20, 2**30, 4 * 2**30)
+        print(paint(f'{r["cpu"]:5.0f}', cpu_heat), paint(bar(r['cpu'] / max_cpu), cpu_heat),
+              paint(f'{size(r["rss"]):>6}', mem_heat), paint(bar(r['rss'] / max_rss), mem_heat) + ' ',
+              (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + paint_name(name, idle) + ' ',
+              paint(prog, DIM if idle else '') + paint(space + args, DIM))
 
 
 def main():
@@ -128,17 +171,35 @@ def main():
     if not os.path.isdir('/proc/self'):
         sys.exit('hp reads /proc, so it only runs on Linux')
     live = sys.stdout.isatty() and not opts.once
+    if not (live and sys.stdin.isatty()):
+        return watch(opts, live, time.sleep)
+    saved = termios.tcgetattr(sys.stdin)
+    try:
+        tty.setcbreak(sys.stdin)
+        watch(opts, live, pressed_q)
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+
+
+def pressed_q(secs):
+    end = time.monotonic() + secs
+    while (left := end - time.monotonic()) > 0:
+        if select.select([sys.stdin], [], [], left)[0] and os.read(sys.stdin.fileno(), 1) in (b'q', b'Q', b''):
+            return True
+    return False
+
+
+def watch(opts, live, wait):
     old, then = sample(), time.monotonic()
-    wait = 1
-    while True:
-        time.sleep(wait)
+    secs = 1
+    while not wait(secs):
         new, now = sample(), time.monotonic()
         if live:
             print('\033[H\033[2J', end='')
         render(rows(old, new, now - then, opts.processes), opts)
         if not live:
             return
-        old, then, wait = new, now, 3
+        old, then, secs = new, now, 3
 
 
 if __name__ == '__main__':
