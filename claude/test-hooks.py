@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 HOOK = Path(__file__).parent / '.claude/hooks/refuse-sibling-worktree.sh'
+TSC_HOOK = HOOK.with_name('refuse-bare-tsc.sh')
 REPO = '/home/u/src/repo'
 INSIDE = f'{REPO}/.claude/worktrees/foo'
 ADD = 'git worktree add'
@@ -115,8 +116,24 @@ SLOW = [
 ]
 
 
-def status(data):
-    return subprocess.run([HOOK], input=data, capture_output=True).returncode
+TSC_REFUSED = [
+    'tsc',
+    'npx tsc --noEmit',
+    'cd x && pnpm exec tsgo -b',
+    'NODE_ENV=x timeout 90 tsc -p .',
+    'node node_modules/typescript/bin/tsc',
+]
+TSC_ALLOWED = [
+    'tsc --version',
+    'pnpm typecheck',
+    '~/.local/bin/heavy-run-slot npx tsc --noEmit',
+    'ls tsc',
+    'echo ok',
+]
+
+
+def status(data, hook=HOOK):
+    return subprocess.run([hook], input=data, capture_output=True).returncode
 
 
 def payload(command, cwd):
@@ -129,6 +146,11 @@ for cases, expected in ((REFUSED, 2), (ALLOWED, 0)):
         got = status(payload(command, cwd))
         if got != expected:
             failures.append(f'expected {expected}, got {got}: {command!r} in {cwd}')
+for commands, expected in ((TSC_REFUSED, 2), (TSC_ALLOWED, 0)):
+    for command in commands:
+        got = status(payload(command, REPO), TSC_HOOK)
+        if got != expected:
+            failures.append(f'expected {expected}, got {got}: {command!r}')
 for data in MALFORMED:
     if status(data) != 0:
         failures.append(f'malformed input not allowed: {data!r}')
@@ -139,5 +161,6 @@ for command in SLOW:
     if elapsed > 1:
         failures.append(f'{elapsed:.1f}s on {len(command)} characters: {command[:30]!r}')
 
-print('\n'.join(failures) or f'{len(REFUSED) + len(ALLOWED) + len(MALFORMED) + len(SLOW)} passed')
+cases = REFUSED, ALLOWED, MALFORMED, SLOW, TSC_REFUSED, TSC_ALLOWED
+print('\n'.join(failures) or f'{sum(map(len, cases))} passed')
 sys.exit(bool(failures))

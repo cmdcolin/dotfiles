@@ -21,6 +21,15 @@
         "hooks": [
           {
             "type": "command",
+            "command": "$HOME/.claude/hooks/refuse-bare-tsc.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
             "command": "$HOME/.claude/hooks/refuse-sibling-worktree.sh"
           }
         ]
