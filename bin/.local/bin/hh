@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Show what is using CPU and memory, named by project instead of full path.
 
-hp        one row per project, with its busiest command
-hp -p     one row per process
-hp -m     sort by memory (works with -p)
-hp -1     print once and exit
+hh        one row per project, with its busiest command
+hh -p     one row per process
+hh -m     sort by memory (works with -p)
+hh -1     print once and exit
 
 Press q to quit. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
 A red "gone" marks processes whose folder was deleted, such as a dev server left
-behind by a removed worktree. They are listed even when idle; hp -p has their pids.
+behind by a removed worktree. They are listed even when idle; hh -p has their pids.
 """
 
 import argparse
@@ -17,12 +17,14 @@ import os
 import re
 import select
 import shutil
+import subprocess
 import sys
 import termios
 import time
 import tty
 from functools import cache
 
+MAC = sys.platform == 'darwin'
 HOME = os.path.expanduser('~')
 TICKS = os.sysconf('SC_CLK_TCK')
 PAGE = os.sysconf('SC_PAGE_SIZE')
@@ -61,8 +63,10 @@ def label(cwd):
         return '(sandbox)'  # browser helpers
     if m := re.search(r'([^/]+)/\.claude/worktrees/([^/]+)', cwd):
         return f'{m[1]}:{m[2]}'
-    if m := re.match(r'/tmp/claude-\d+/s/(\d+)', cwd):
+    if m := re.match(r'(?:/private)?/tmp/claude-\d+/s/(\d+)', cwd):
         return f'scratch:{m[1][-6:]}'
+    if m := re.search(r'/Library/Containers/([^/]+)', cwd):
+        return m[1]  # sandboxed Mac apps all run in a folder called Data
     d = cwd
     while d not in ('/', HOME):
         if os.path.exists(f'{d}/.git'):
@@ -89,8 +93,7 @@ def read(path):
         return f.read().decode(errors='replace')
 
 
-def command(pid, comm):
-    args = read(f'/proc/{pid}/cmdline').rstrip('\0').split('\0')
+def command(args, comm):
     if not args[0]:
         return comm
     # A script says more than its interpreter's flags or the folders above it.
@@ -104,7 +107,7 @@ def command(pid, comm):
     return ' '.join([prog, *args[1:]])
 
 
-def sample():
+def sample_linux():
     procs = {}
     for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
@@ -112,11 +115,65 @@ def sample():
             comm = stat[stat.index('(') + 1:stat.rindex(')')]
             f = stat[stat.rindex(')') + 2:].split()
             cwd = os.readlink(f'/proc/{pid}/cwd')
+            args = read(f'/proc/{pid}/cmdline').rstrip('\0').split('\0')
             # Start time tells a reused pid from the process that had it before.
-            procs[pid, f[19]] = (int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(pid, comm))
+            procs[pid, f[19]] = (int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(args, comm))
         except (OSError, ValueError):
             pass  # exited meanwhile, or another user's
     return procs
+
+
+def run(*cmd):
+    # No status check: lsof exits 1 when it could not read some process.
+    env = {**os.environ, 'LC_ALL': 'en_US.UTF-8'}
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env).stdout.decode(errors='replace')
+
+
+def sample_mac():
+    uid = str(os.getuid())
+    cwds, pid = {}, None
+    for line in run('/usr/sbin/lsof', '-a', '-d', 'cwd', '-u', uid, '-Fpn').splitlines():
+        if line.startswith('p'):
+            pid = line[1:]
+        elif line.startswith('n'):
+            cwds[pid] = line[1:]
+    # ps joins arguments with spaces and a program's path can hold spaces too,
+    # so the path comes from a listing of its own.
+    comms = {}
+    for line in run('/bin/ps', '-xww', '-U', uid, '-o', 'pid=,comm=').splitlines():
+        pid, _, comm = line.strip().partition(' ')
+        comms[pid] = comm.strip()
+    procs = {}
+    for line in run('/bin/ps', '-xww', '-U', uid, '-o', 'pid=,lstart=,time=,rss=,args=').splitlines():
+        f = line.split(None, 8)
+        if len(f) < 9 or f[0] not in cwds:
+            continue
+        pid, args, cwd, comm = f[0], f[8], cwds[f[0]], comms.get(f[0], '')
+        argv = args.split()
+        if comm and args.startswith(comm):
+            # No-break spaces keep "Google Chrome Helper" one word.
+            argv = [os.path.basename(comm).replace(' ', '\u00a0'), *args[len(comm):].split()]
+        secs = 0
+        for part in f[6].split(':'):
+            secs = secs * 60 + float(part)
+        try:
+            os.stat(cwd)
+        except FileNotFoundError:
+            cwd += ' (deleted)'
+        except OSError:
+            pass  # a folder macOS keeps private
+        procs[pid, ' '.join(f[1:6])] = (secs * TICKS, int(f[7]) * 1024, cwd, command(argv, comm))
+    return procs
+
+
+sample = sample_mac if MAC else sample_linux
+
+
+def available():
+    if MAC:
+        percent, total = run('/usr/sbin/sysctl', '-n', 'kern.memorystatus_level', 'hw.memsize').split()
+        return int(total) * int(percent) // 100
+    return int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
 
 
 def size(n):
@@ -146,7 +203,7 @@ def render(data, opts):
     kept = [] if opts.processes else [r for r in data[fits:] if r['gone']][:fits // 2]
     data = data[:fits - len(kept)] + kept
     w = min(32, max([len(r['name']) + 5 * r['gone'] for r in data] + [7]))
-    avail = int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
+    avail = available()
     # At least one core, so an idle machine does not draw full bars.
     max_cpu = max([r['cpu'] for r in data] + [100])
     max_rss = max([r['rss'] for r in data] + [1])
@@ -181,8 +238,6 @@ def main():
     p.add_argument('-m', '--memory', action='store_true')
     p.add_argument('-1', '--once', action='store_true')
     opts = p.parse_args()
-    if not os.path.isdir('/proc/self'):
-        sys.exit('hp reads /proc, so it only runs on Linux')
     live = sys.stdout.isatty() and not opts.once
     if not (live and sys.stdin.isatty()):
         return watch(opts, live, time.sleep)

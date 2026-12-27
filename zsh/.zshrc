@@ -42,7 +42,6 @@ alias g="git status"
 alias yy="pnpm lint"
 alias ppp="make push-docx && git push"
 alias gggg="git add . && git commit --amend --no-edit"
-alias hh="htop"
 alias ttt="pnpm typecheck --noEmit --watch"
 alias mm='git fetch origin && git reset --hard origin/main'
 alias v="vim"
