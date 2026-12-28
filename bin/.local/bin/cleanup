@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # Reclaim disk on Ubuntu. Safe by default; --tmp and --docker are opt-in and
-# destructive. /tmp is tmpfs size=16G mounted usrquota, so filling it surfaces
-# as "disk quota exceeded" (EDQUOT), not "no space left" — check it first.
+# destructive. Run `disk` first: what fills the laptop is mostly Claude
+# scratchpads under /tmp, which this never touches.
 
 do_tmp=0 do_docker=0
 for a in "$@"; do

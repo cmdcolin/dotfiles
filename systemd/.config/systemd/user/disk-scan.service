@@ -1,0 +1,8 @@
+[Unit]
+Description=Measure folder sizes for the disk command
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/disk scan
+Nice=19
+IOSchedulingClass=idle

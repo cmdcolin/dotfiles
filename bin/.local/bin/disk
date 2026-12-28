@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""What is filling the disk. Usage:
+
+  disk              read-only report, under a minute
+  disk scan         measure everything again, slowly; disk-scan.timer does it nightly
+  disk rm ID...     delete the named Claude scratchpads; keeps one that is in
+                    use, that a note or link points into, or that holds
+                    uncommitted or unpushed git work
+
+The report takes sizes under a day old from the last scan and measures the rest
+for up to DISK_SECONDS (45), oldest first, so a second run gets further.
+`cleanup` clears the package caches; this covers what needs a person to choose.
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+ROOT = f"/tmp/claude-{os.getuid()}/s"
+CACHE = f"{HOME}/.cache/disk-sizes.json"
+SECONDS = float(os.environ.get("DISK_SECONDS", 45))
+PAT = re.compile(re.escape(ROOT) + r"/(\d{12})")
+
+
+def load_cache():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def measure(paths, seconds, fresh):
+    """{path: (KB or None, note)}; sizes under `fresh` seconds old are reused."""
+    start, old = time.time(), load_cache()
+    end = start + seconds
+
+    def one(p):
+        if p in old and start - old[p][1] < fresh:
+            return p, old[p][0], time.strftime("at %H:%M", time.localtime(old[p][1]))
+        left = end - time.time()
+        if left > 0:
+            try:
+                out = subprocess.run(["du", "-xsk", "--", p], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, timeout=left).stdout
+                if out:
+                    return p, int(out.split()[0]), ""
+            except subprocess.TimeoutExpired:
+                pass
+        if p in old:
+            return p, old[p][0], "as of " + time.strftime("%m-%d", time.localtime(old[p][1]))
+        return p, None, "not measured in time"
+
+    with ThreadPoolExecutor(8) as ex:
+        res = {p: (kb, note) for p, kb, note in ex.map(one, sorted(paths, key=lambda p: old.get(p, [0, 0])[1]))}
+    old = load_cache()  # a scan may have finished meanwhile
+    old.update({p: [kb, time.time()] for p, (kb, note) in res.items() if not note})
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = f"{CACHE}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump({p: v for p, v in old.items() if os.path.exists(p)}, f)
+    os.replace(tmp, CACHE)
+    return res
+
+
+def rg(pattern, files, *flags):
+    """(file, match) pairs; the transcripts run to gigabytes, so not in Python."""
+    if not files:
+        return []
+    out = subprocess.run(["rg", "-uuu", "-a", "-oH", "--no-heading", "-N", "-0", *flags,
+                          "-e", pattern, "--", *files], stdout=subprocess.PIPE,
+                         text=True, errors="replace")
+    if out.returncode > 1:
+        sys.exit("disk: rg failed, so sessions in use cannot be told apart")
+    return [line.split("\0", 1) for line in out.stdout.splitlines() if "\0" in line]
+
+
+def sessions():
+    """(scratchpad id -> session titles, ids that a running session mentions)."""
+    live = set()
+    for f in glob.glob(f"{HOME}/.claude*/sessions/*.json"):
+        try:
+            with open(f) as fh:
+                s = json.load(fh)
+            if os.path.exists(f"/proc/{s['pid']}"):
+                live.add(s["sessionId"])
+        except (OSError, ValueError, KeyError):
+            pass
+    files = list({os.path.realpath(f) for f in glob.glob(f"{HOME}/.claude*/projects/*/*.jsonl")})
+    ids = ROOT + r"/\d{12}"
+    used = {m[-12:] for _, m in rg(ids, [f for f in files if os.path.basename(f)[:-6] in live])}
+    first = {}
+    for f, m in rg(ids, files, "-m1"):
+        first.setdefault(f, m[-12:])
+    titles = dict(rg(r'"(aiTitle|customTitle)":"[^"]*"', list(first)))
+    names = {}
+    for f, i in first.items():
+        if f in titles:
+            names.setdefault(i, set()).add(titles[f].split('":"', 1)[1][:-1])
+    return names, used
+
+
+def noted():
+    """{scratchpad id: a note or symlink outside /tmp that points into it}."""
+    notes = [f for g in ("todos/*.md", "claude-scratch/*/*.md", "claude-scratch/*.md",
+                         ".claude*/projects/*/memory/*.md") for f in glob.glob(f"{HOME}/{g}")]
+    found = {m[-12:]: f for f, m in rg(ROOT + r"/\d{12}", notes)}
+    links = subprocess.run(["find", f"{HOME}/claude-scratch", "-name", "node_modules", "-prune",
+                            "-o", "-type", "l", "-lname", f"{ROOT}/*", "-printf", "%p\\0%l\\n"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    for line in links.splitlines():
+        f, _, target = line.partition("\0")
+        found.update({i: f for i in PAT.findall(target)})
+    return found
+
+
+def open_now():
+    """Scratchpads some process has as its cwd or holds a file open in."""
+    ids = set()
+    for link in glob.glob("/proc/[0-9]*/cwd") + glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            ids.update(PAT.findall(os.readlink(link)))
+        except OSError:
+            pass
+    return ids
+
+
+def kids(d):
+    try:
+        return [e.path for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
+def report(scan=False):
+    print(subprocess.run(["df", "-h", "/", *glob.glob(f"/media/{os.environ.get('USER', '')}/*")],
+                         stdout=subprocess.PIPE, text=True).stdout.rstrip())
+    scratch = kids(ROOT)
+    tmp = [d for d in kids("/tmp") if d != os.path.dirname(ROOT)]
+    saved = kids(f"{HOME}/claude-scratch")
+    cache = kids(f"{HOME}/.cache")
+    trees = kids(f"{HOME}/src/jbrowse-components/.claude/worktrees")
+    src = kids(f"{HOME}/src")
+    home = [d for d in kids(HOME) if os.path.basename(d) not in ("src", "claude-scratch", ".cache")]
+    # Slowest last, so the deadline cuts those and not the easy wins.
+    paths = scratch + tmp + saved + cache + home + trees + src
+    if scan:
+        measure(paths, 3600, 0)
+        return
+    size = measure(paths, SECONDS, 86400)
+    names, used = sessions()
+    busy, notes = used | open_now(), noted()
+
+    def who(p):
+        i = os.path.basename(p)
+        age = (time.time() - max(os.stat(q).st_mtime for q in [p, *kids(p)])) / 86400
+        return (f"{i}  {'IN USE' if i in busy else f'{age:.1f}d':6}  "
+                + (" / ".join(sorted(names.get(i, []))) or "(no session found)")
+                + (f"  [noted in {notes[i].replace(HOME, '~')}]" if i in notes else ""))
+
+    def table(title, paths, top, label=lambda p: p.replace(HOME, "~")):
+        rows = sorted(paths, key=lambda p: -(size[p][0] or 0))
+        missing = sum(size[p][0] is None for p in rows)
+        print(f"\n== {title}: {sum(size[p][0] or 0 for p in rows) / 2**20:.1f} GB"
+              + (f" and {missing} not measured in time" if missing else ""))
+        for p in [p for p in rows if (size[p][0] or 0) > 200 * 1024][:top]:
+            kb, note = size[p]
+            print(f"{kb / 2**20:6.1f}  {label(p)}" + (f"  ({note})" if "as of" in note else ""))
+
+    table("Claude scratchpads, `disk rm ID...`", scratch, 25, who)
+    table("rest of /tmp", tmp, 8)
+    table("~/claude-scratch", saved, 8)
+    table("~/.cache", cache, 6)
+    table("jbrowse-components worktrees", trees, 10)
+    table("~/src", src, 12)
+    table("rest of ~", home, 10)
+
+
+def unsaved(top):
+    """Checkouts under top whose edits or commits exist nowhere else."""
+    found = []
+    for d, dirs, files in os.walk(top):
+        if ".git" in dirs or ".git" in files:
+            for cmd in (["status", "--porcelain"],
+                        ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"]):
+                r = subprocess.run(["git", "-C", d, *cmd], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL)
+                if r.returncode or r.stdout:
+                    found.append(d)
+                    break
+        dirs[:] = [x for x in dirs if x not in ("node_modules", ".git")]
+    return found
+
+
+def remove(ids):
+    bad = [i for i in ids if not re.fullmatch(r"\d{12}", i) or not os.path.isdir(f"{ROOT}/{i}")]
+    if bad or not ids:
+        sys.exit(f"disk rm: no such scratchpad: {' '.join(bad) or '(none given)'}")
+    busy, notes = sessions()[1] | open_now(), noted()
+    kept = 0
+    for i in ids:
+        top = f"{ROOT}/{i}"
+        if i in busy:
+            print(f"{i} kept: in use")
+            kept = 1
+        elif i in notes:
+            print(f"{i} kept: {notes[i]} points into it")
+            kept = 1
+        elif git := unsaved(top):
+            print(f"{i} kept: uncommitted or unpushed work in\n  " + "\n  ".join(git))
+            kept = 1
+        else:
+            shutil.rmtree(top, ignore_errors=True)
+            print(f"{i} " + ("partly removed" if os.path.exists(top) else "removed"))
+    print(f"{shutil.disk_usage('/').free / 2**30:.1f} GB free")
+    sys.exit(kept)
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if not args:
+        report()
+    elif args == ["scan"]:
+        report(scan=True)
+    elif args[0] == "rm":
+        remove(args[1:])
+    else:
+        print(__doc__)
+        sys.exit(0 if args[0] in ("-h", "--help") else 2)
