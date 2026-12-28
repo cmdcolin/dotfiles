@@ -74,15 +74,28 @@ def rg(pattern, files, *flags):
     return [line.split("\0", 1) for line in out.stdout.splitlines() if "\0" in line]
 
 
+def ancestors():
+    """Pids above this one, among them the Claude session that ran it, if any."""
+    pid, out = os.getpid(), set()
+    while pid > 1:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except OSError:
+            break
+        out.add(pid)
+    return out
+
+
 def sessions():
     """(scratchpad id -> session titles, ids that a running session mentions)."""
-    live = set()
+    live, own, above = set(), set(), ancestors()
     for f in glob.glob(f"{HOME}/.claude*/sessions/*.json"):
         try:
             with open(f) as fh:
                 s = json.load(fh)
             if os.path.exists(f"/proc/{s['pid']}"):
-                live.add(s["sessionId"])
+                (own if s["pid"] in above else live).add(s["sessionId"])
         except (OSError, ValueError, KeyError):
             pass
     files = list({os.path.realpath(f) for f in glob.glob(f"{HOME}/.claude*/projects/*/*.jsonl")})
@@ -91,6 +104,9 @@ def sessions():
     first = {}
     for f, m in rg(ids, files, "-m1"):
         first.setdefault(f, m[-12:])
+    # Reading this report puts other scratchpads' paths in the caller's transcript,
+    # so of its mentions only the first, its own scratchpad, counts.
+    used |= {i for f, i in first.items() if os.path.basename(f)[:-6] in own}
     titles = dict(rg(r'"(aiTitle|customTitle)":"[^"]*"', list(first)))
     names = {}
     for f, i in first.items():
@@ -134,7 +150,7 @@ def kids(d):
 def report(scan=False):
     print(subprocess.run(["df", "-h", "/", *glob.glob(f"/media/{os.environ.get('USER', '')}/*")],
                          stdout=subprocess.PIPE, text=True).stdout.rstrip())
-    scratch = kids(ROOT)
+    scratch = [d for d in kids(ROOT) if re.fullmatch(r"\d{12}", os.path.basename(d))]
     tmp = [d for d in kids("/tmp") if d != os.path.dirname(ROOT)]
     saved = kids(f"{HOME}/claude-scratch")
     cache = kids(f"{HOME}/.cache")
