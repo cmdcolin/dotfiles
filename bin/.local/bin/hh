@@ -6,11 +6,16 @@ hh -p     one row per process
 hh -m     sort by memory (works with -p)
 hh -1     print once and exit
 
-Press q to quit. The bars compare rows: the biggest one listed is full width.
+Press q to quit, m to switch the sort, p to switch rows. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
 On a Mac, apps opened from the Dock show by name and Apple's services as (macOS).
 A red "gone" marks processes whose folder was deleted, such as a dev server left
 behind by a removed worktree. They are listed even when idle; hh -p has their pids.
+
+On Linux, memory is PSS, which splits shared pages among the processes sharing
+them. Reading it is slow, so the live view fills it in over the first few
+refreshes. CPU includes children that have exited, counted on their parent.
+(other users) is everything run by someone else, including the system.
 """
 
 import argparse
@@ -18,12 +23,14 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import termios
 import time
 import tty
 from functools import cache
+from typing import NamedTuple
 
 MAC = sys.platform == 'darwin'
 HOME = os.path.expanduser('~')
@@ -56,22 +63,28 @@ def paint_name(name, idle):
 
 
 @cache
-def label(cwd):
+def locate(cwd):
+    """The name to show for a folder, and the path that tells same names apart."""
     cwd = cwd.removesuffix(' (deleted)')
     if cwd == HOME:
-        return '~'
+        return '~', '~'
     if cwd.startswith('/proc/'):
-        return '(sandbox)'  # browser helpers
+        return '(sandbox)', ''  # browser helpers
     if m := re.search(r'([^/]+)/\.claude/worktrees/([^/]+)', cwd):
-        return f'{m[1]}:{m[2]}'
+        return f'{m[1]}:{m[2]}', cwd[:m.start()] + m[1]
     if m := re.match(r'(?:/private)?/tmp/claude-\d+/s/(\d+)', cwd):
-        return f'scratch:{m[1][-6:]}'
+        return f'scratch:{m[1][-6:]}', ''
     d = cwd
     while d not in ('/', HOME):
         if os.path.exists(f'{d}/.git'):
-            return os.path.basename(d)
+            return os.path.basename(d), d
         d = os.path.dirname(d)
-    return os.path.basename(cwd) or '/'
+    if m := re.match(re.escape(HOME) + r'/snap/([^/]+)', cwd):
+        return m[1], ''  # the folder below is a revision number
+    name = os.path.basename(cwd) or '/'
+    if cwd.startswith('/tmp/') and re.fullmatch(r'tmp[\w.-]{6,}', name):
+        return '(tmp)', ''
+    return name, cwd if cwd != '/' else ''
 
 
 def is_gone(cwd):
@@ -97,29 +110,98 @@ def command(args, comm):
         return comm
     # A script says more than its interpreter's flags or the folders above it.
     prog = os.path.basename(args[0].split(' ')[0])
-    if re.match(r'(node|python|ruby|perl|bash|zsh|sh)', prog):
-        script = next((a for a in args[1:] if re.search(r'\w\.(m?[jt]s|cjs|py|rb|pl|sh)$|/bin/', a)
-                       and not a.startswith('-')), None)
-        if script:
-            i = args.index(script)
-            return ' '.join([prog, os.path.basename(script), *args[i + 1:]])
+    if re.fullmatch(r'(node|nodejs|python|ruby|perl|bash|zsh|sh|dash)[\d.]*', prog):
+        for i, a in enumerate(args[1:], 1):
+            if re.fullmatch(r'-[a-z]*c', a):
+                break  # what follows is code, which may mention any path
+            if not a.startswith('-') and re.search(r'\w\.(m?[jt]s|cjs|py|rb|pl|sh)$|/bin/', a):
+                return ' '.join([prog, os.path.basename(a), *args[i + 1:]])
     return ' '.join([prog, *args[1:]])
+
+
+class Proc(NamedTuple):
+    ticks: float  # CPU used by the process itself
+    rss: int
+    cwd: str
+    cmd: str
+    reaped: int = 0  # CPU used by children that have exited
+    parent: str = ''
+    started: float = 0  # ticks since boot
 
 
 def sample_linux():
     procs = {}
+    uid = str(os.getuid())
     for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
             stat = read(f'/proc/{pid}/stat')
             comm = stat[stat.index('(') + 1:stat.rindex(')')]
             f = stat[stat.rindex(')') + 2:].split()
-            cwd = os.readlink(f'/proc/{pid}/cwd')
+            try:
+                cwd = os.readlink(f'/proc/{pid}/cwd')
+            except PermissionError:
+                # Some of your own processes hide their folder too.
+                own = re.search(r'^Uid:\s+(\d+)', read(f'/proc/{pid}/status'), re.M)[1] == uid
+                cwd = '/(private)' if own else '/(other users)'
             args = read(f'/proc/{pid}/cmdline').rstrip('\0').split('\0')
             # Start time tells a reused pid from the process that had it before.
-            procs[pid, f[19]] = (int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(args, comm))
+            procs[pid, f[19]] = Proc(int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(args, comm),
+                                     int(f[13]) + int(f[14]), f[1], int(f[19]))
         except (OSError, ValueError):
-            pass  # exited meanwhile, or another user's
+            pass  # exited meanwhile
     return procs
+
+
+def cpu_ticks(old, new, since):
+    """CPU each process used between two samples, the second begun after `since`."""
+    used = {}
+    for key, p in new.items():
+        if key in old:
+            used[key] = p.ticks - old[key].ticks
+        else:
+            used[key] = p.ticks if p.started > since else 0
+    # A parent is handed a child's whole lifetime when the child exits, so take
+    # off what earlier samples already showed for that child.
+    seen = {}
+    pids = {key[0]: key for key in old}
+    alive = {key[0]: key for key in new}
+    for key, p in old.items():
+        if key in new:
+            continue
+        parent, hops = p.parent, 0
+        while parent not in alive and parent in pids and hops < 50:
+            parent, hops = old[pids[parent]].parent, hops + 1
+        if parent in alive:
+            seen[alive[parent]] = seen.get(alive[parent], 0) + p.ticks + p.reaped
+    for key, p in new.items():
+        before = old[key].reaped if key in old else 0 if p.started > since else p.reaped
+        used[key] += max(0, p.reaped - before - seen.get(key, 0))
+    return used
+
+
+shares = {}  # process -> (PSS / RSS, the RSS it was measured at)
+
+
+def use_pss(procs, budget):
+    """Replace RSS with PSS, re-reading the most out of date within `budget` seconds."""
+    def stale(key):
+        if key not in shares:
+            return 2, procs[key].rss
+        return abs(procs[key].rss / shares[key][1] - 1), procs[key].rss
+
+    for key in shares.keys() - procs.keys():
+        del shares[key]
+    end = time.monotonic() + budget
+    due = [k for k, p in procs.items() if p.rss > 20 * 2**20 and stale(k)[0] > .2]
+    for key in sorted(due, key=stale, reverse=True):
+        if time.monotonic() > end:
+            break
+        try:
+            pss = int(re.search(r'^Pss:\s+(\d+)', read(f'/proc/{key[0]}/smaps_rollup'), re.M)[1]) * 1024
+        except (OSError, TypeError):
+            pss = procs[key].rss  # not ours to read
+        shares[key] = min(1, pss / procs[key].rss), procs[key].rss
+    return {k: p._replace(rss=int(p.rss * shares[k][0])) if k in shares else p for k, p in procs.items()}
 
 
 def run(*cmd):
@@ -184,7 +266,7 @@ def sample_mac():
                 cwd += ' (deleted)'
             except OSError:
                 pass  # a folder macOS keeps private
-        procs[pid, ' '.join(f[1:6])] = (secs * TICKS, mem.get(pid, int(f[7]) * 1024), cwd, command(argv, comm))
+        procs[pid, ' '.join(f[1:6])] = Proc(secs * TICKS, mem.get(pid, int(f[7]) * 1024), cwd, command(argv, comm))
     return procs
 
 
@@ -202,22 +284,36 @@ def size(n):
     return f'{n / 2**30:.1f}G' if n >= 2**30 else f'{n / 2**20:.0f}M'
 
 
-def rows(old, new, secs, per_process):
+def rows(new, used, secs, per_process):
     out = {}
-    for key, (ticks, rss, cwd, cmd) in new.items():
-        cpu = 100 * (ticks - old[key][0]) / TICKS / secs if key in old else 0
-        gone = is_gone(cwd)
-        group = key if per_process else (label(cwd), gone)
+    for key, p in new.items():
+        cpu = 100 * used.get(key, 0) / TICKS / secs
+        gone = is_gone(p.cwd)
+        name, path = locate(p.cwd)
+        if name == '(sandbox)':
+            name = f'({p.cmd.split(" ")[0]})'  # one row per browser
+        group = key if per_process else (name, path, gone)
         r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'top': (-1, 0), 'cmd': '',
-                                   'name': label(cwd), 'gone': gone, 'pid': key[0]})
+                                   'name': name, 'path': path, 'gone': gone, 'pid': key[0]})
         r['cpu'] += cpu
-        r['rss'] += rss
-        if (cpu, rss) > r['top']:
-            r['top'], r['cmd'] = (cpu, rss), cmd
+        r['rss'] += p.rss
+        if (cpu, p.rss) > r['top']:
+            r['top'], r['cmd'] = (cpu, p.rss), p.cmd
+    paths = {}
+    for r in out.values():
+        paths.setdefault(r['name'], set()).add(r['path'])
+    for r in out.values():
+        if len(paths[r['name']] - {''}) > 1 and r['path']:
+            r['name'] = f'{os.path.basename(os.path.dirname(r["path"]))}/{r["name"]}'
     return list(out.values())
 
 
+def total_memory():
+    return os.sysconf('SC_PHYS_PAGES') * PAGE
+
+
 def render(data, opts):
+    """The screen as a list of lines."""
     width, height = shutil.get_terminal_size()
     data.sort(key=lambda r: (r['rss'], r['cpu']) if opts.memory else (r['cpu'], r['rss']), reverse=True)
     fits = max(1, height - 4)
@@ -230,13 +326,14 @@ def render(data, opts):
     max_cpu = max([r['cpu'] for r in data] + [100])
     max_rss = max([r['rss'] for r in data] + [1])
     load, cores = os.getloadavg()[0], os.cpu_count()
-    print(paint('load ', DIM) + paint(f'{load:.0f}', RED if load > 2 * cores else YELLOW if load > cores else GREEN)
+    total = total_memory()
+    lines = [paint('load ', DIM) + paint(f'{load:.0f}', RED if load > 2 * cores else YELLOW if load > cores else GREEN)
           + paint(f' on {cores} cores, ', DIM)
-          + paint(size(avail), RED if avail < 3 * 2**30 else YELLOW if avail < 6 * 2**30 else GREEN)
-          + paint(' memory free', DIM) + '\n')
+          + paint(size(avail), RED if avail < total / 10 else YELLOW if avail < total / 5 else GREEN)
+          + paint(' memory free', DIM), '']
     pid_head = f'{"PID":>8}  ' if opts.processes else ''
     head = f'{"CPU%":>5} {"":6} {"MEM":>6} {"":6}  {pid_head}{"PROJECT":<{w}}  '
-    print(paint((head + 'COMMAND')[:width], BOLD))
+    lines.append(paint((head + 'COMMAND')[:width], BOLD))
     for r in data:
         # Cut to width before painting, since escape codes have a length but no width.
         cmd = re.sub(r'[\x00-\x1f\x7f]', ' ', r['cmd'])[:max(0, width - len(head))]
@@ -248,10 +345,12 @@ def render(data, opts):
             name = paint_name(f'{shorten(r["name"], w):<{w}}', idle)
         cpu_heat = heat(r['cpu'], 5, 100, 300)
         mem_heat = heat(r['rss'], 200 * 2**20, 2**30, 4 * 2**30)
-        print(paint(f'{r["cpu"]:5.0f}', cpu_heat), paint(bar(r['cpu'] / max_cpu), cpu_heat),
-              paint(f'{size(r["rss"]):>6}', mem_heat), paint(bar(r['rss'] / max_rss), mem_heat) + ' ',
-              (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + name + ' ',
-              paint(prog, DIM if idle else '') + paint(space + args, DIM))
+        lines.append(' '.join([
+            paint(f'{r["cpu"]:5.0f}', cpu_heat), paint(bar(r['cpu'] / max_cpu), cpu_heat),
+            paint(f'{size(r["rss"]):>6}', mem_heat), paint(bar(r['rss'] / max_rss), mem_heat) + ' ',
+            (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + name + ' ',
+            paint(prog, DIM if idle else '') + paint(space + args, DIM)]))
+    return lines
 
 
 def main():
@@ -261,35 +360,85 @@ def main():
     p.add_argument('-1', '--once', action='store_true')
     opts = p.parse_args()
     live = sys.stdout.isatty() and not opts.once
-    if not (live and sys.stdin.isatty()):
+    if not live:
         return watch(opts, live, time.sleep)
-    saved = termios.tcgetattr(sys.stdin)
+    keys = sys.stdin.isatty()
+    saved = termios.tcgetattr(sys.stdin) if keys else None
+
+    def enter():
+        if keys:
+            tty.setcbreak(sys.stdin)
+        print('\033[?1049h\033[?25l', end='', flush=True)  # own screen, no cursor
+
+    def leave():
+        print('\033[?25h\033[?1049l', end='', flush=True)
+        if keys:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+
+    def suspend(*_):
+        leave()
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)  # stops here until resumed
+        signal.signal(signal.SIGTSTP, suspend)
+        enter()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: sys.exit(128 + n))
+    signal.signal(signal.SIGTSTP, suspend)
     try:
-        tty.setcbreak(sys.stdin)
-        watch(opts, live, pressed_q)
+        enter()
+        watch(opts, live, read_key if keys else time.sleep)
     finally:
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+        leave()
 
 
-def pressed_q(secs):
+def read_key(secs):
+    """The next key pressed within `secs` that does something, or None."""
     end = time.monotonic() + secs
     while (left := end - time.monotonic()) > 0:
-        if select.select([sys.stdin], [], [], left)[0] and os.read(sys.stdin.fileno(), 1) in (b'q', b'Q', b''):
-            return True
-    return False
+        if select.select([sys.stdin], [], [], left)[0]:
+            key = os.read(sys.stdin.fileno(), 1).decode(errors='replace').lower()
+            if key in ('q', 'm', 'p', ''):
+                return key or 'q'  # '' is end of input
+    return None
+
+
+def now_ticks():
+    return 0 if MAC else time.clock_gettime(time.CLOCK_BOOTTIME) * TICKS
 
 
 def watch(opts, live, wait):
-    old, then = sample(), time.monotonic()
-    secs = 1
-    while not wait(secs):
-        new, now = sample(), time.monotonic()
-        if live:
-            print('\033[H\033[2J', end='')
-        render(rows(old, new, now - then, opts.processes), opts)
-        if not live:
+    # Printing once can take the time to measure everything; a live view cannot.
+    budget = .3 if live else 60
+    since, then = now_ticks(), time.monotonic()
+    old = sample()
+    delay, frame = 1, None
+    while True:
+        key = wait(delay)
+        if key == 'q':
             return
-        old, then, secs = new, now, 3
+        if key:
+            opts.memory ^= key == 'm'
+            opts.processes ^= key == 'p'
+            delay = max(0, then + period - time.monotonic())
+        else:
+            next_since, now = now_ticks(), time.monotonic()
+            new = sample()
+            used = cpu_ticks(old, new, since)
+            if not MAC:
+                new = use_pss(new, budget)
+            frame = new, used, now - then
+            old, since, then = new, next_since, now
+            delay = period = 3
+        if not frame:
+            delay, period = max(0, then + 1 - time.monotonic()), 1
+            continue
+        lines = render(rows(*frame, opts.processes), opts)
+        if not live:
+            print('\n'.join(lines))
+            return
+        # Overwrite in place, clearing what is left of each line, so nothing flickers.
+        print('\033[H' + '\033[K\n'.join(lines) + '\033[K\033[J', end='', flush=True)
 
 
 if __name__ == '__main__':
