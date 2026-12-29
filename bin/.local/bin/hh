@@ -15,7 +15,8 @@ behind by a removed worktree. They are listed even when idle; hh -p has their pi
 On Linux, memory is PSS, which splits shared pages among the processes sharing
 them. Reading it is slow, so the live view fills it in over the first few
 refreshes. CPU includes children that have exited, counted on their parent.
-(other users) is everything run by someone else, including the system.
+On Linux, (other users) is everything run by someone else, including the system.
+Its memory leaves out shared pages, which cannot be split without permission.
 """
 
 import argparse
@@ -130,53 +131,86 @@ class Proc(NamedTuple):
 
 
 def sample_linux():
-    procs = {}
+    procs, zombies = {}, []
     uid = str(os.getuid())
     for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
             stat = read(f'/proc/{pid}/stat')
             comm = stat[stat.index('(') + 1:stat.rindex(')')]
             f = stat[stat.rindex(')') + 2:].split()
+            rss, cwd = int(f[21]) * PAGE, None
             try:
                 cwd = os.readlink(f'/proc/{pid}/cwd')
             except PermissionError:
+                status = read(f'/proc/{pid}/status')
                 # Some of your own processes hide their folder too.
-                own = re.search(r'^Uid:\s+(\d+)', read(f'/proc/{pid}/status'), re.M)[1] == uid
-                cwd = '/(private)' if own else '/(other users)'
+                if re.search(r'^Uid:\s+(\d+)', status, re.M)[1] == uid:
+                    cwd = '/(private)'
+                else:
+                    cwd = '/(other users)'
+                    # Summed RSS would count what they share once per process.
+                    anon = re.search(r'^RssAnon:\s+(\d+)', status, re.M)
+                    rss = int(anon[1]) * 1024 if anon else 0
+            except FileNotFoundError:
+                if f[0] != 'Z':
+                    raise
             args = read(f'/proc/{pid}/cmdline').rstrip('\0').split('\0')
             # Start time tells a reused pid from the process that had it before.
-            procs[pid, f[19]] = Proc(int(f[11]) + int(f[12]), int(f[21]) * PAGE, cwd, command(args, comm),
-                                     int(f[13]) + int(f[14]), f[1], int(f[19]))
+            key = pid, f[19]
+            procs[key] = Proc(int(f[11]) + int(f[12]), rss, cwd, command(args, comm),
+                              int(f[13]) + int(f[14]), f[1], int(f[19]))
+            # A zombie has no folder, but dropping it would lose track of its CPU.
+            if cwd is None:
+                zombies.append(key)
         except (OSError, ValueError):
             pass  # exited meanwhile
+    folders = {key[0]: p.cwd for key, p in procs.items() if p.cwd}
+    for key in zombies:
+        procs[key] = procs[key]._replace(cwd=folders.get(procs[key].parent, '/(private)'))
     return procs
 
 
-def cpu_ticks(old, new, since):
-    """CPU each process used between two samples, the second begun after `since`."""
-    used = {}
+def cpu_ticks(old, new, since, owed=()):
+    """CPU each process used between two samples, the second begun after `since`.
+
+    A parent is handed a child's whole lifetime when it reaps the child, so what
+    earlier samples already showed for that child has to come off again. Also
+    returns what could not be taken off yet, to pass in as `owed` next time.
+    """
+    used, credit = {}, {}
     for key, p in new.items():
-        if key in old:
-            used[key] = p.ticks - old[key].ticks
-        else:
-            used[key] = p.ticks if p.started > since else 0
-    # A parent is handed a child's whole lifetime when the child exits, so take
-    # off what earlier samples already showed for that child.
-    seen = {}
+        fresh = p.started > since
+        used[key] = p.ticks - old[key].ticks if key in old else p.ticks if fresh else 0
+        before = old[key].reaped if key in old else 0 if fresh else p.reaped
+        credit[key] = max(0, p.reaped - before)
     pids = {key[0]: key for key in old}
     alive = {key[0]: key for key in new}
+    left = 0
     for key, p in old.items():
         if key in new:
             continue
-        parent, hops = p.parent, 0
-        while parent not in alive and parent in pids and hops < 50:
-            parent, hops = old[pids[parent]].parent, hops + 1
-        if parent in alive:
-            seen[alive[parent]] = seen.get(alive[parent], 0) + p.ticks + p.reaped
-    for key, p in new.items():
-        before = old[key].reaped if key in old else 0 if p.started > since else p.reaped
-        used[key] += max(0, p.reaped - before - seen.get(key, 0))
-    return used
+        debt, parent, hops = p.ticks + p.reaped, p.parent, 0
+        while debt and hops < 50 and (parent in alive or parent in pids):
+            if parent in alive:
+                paid = min(debt, credit[alive[parent]])
+                credit[alive[parent]] -= paid
+                debt -= paid
+            node = alive.get(parent) or pids[parent]
+            parent, hops = (new if node in new else old)[node].parent, hops + 1
+        left += debt
+    # Orphans are reaped by init or a subreaper, not the ancestors walked above.
+    # Or the parent was read before it reaped, and pays in the next sample.
+    late = sum(owed)
+    for key in sorted(credit, key=credit.get, reverse=True):
+        paid = min(late + left, credit[key])
+        credit[key] -= paid
+        from_late = min(late, paid)
+        late -= from_late
+        left -= paid - from_late
+    for key in used:
+        used[key] += credit[key]
+    # Carried once: what nothing reaps must not eat into later children.
+    return used, [left] if left else []
 
 
 shares = {}  # process -> (PSS / RSS, the RSS it was measured at)
@@ -192,7 +226,11 @@ def use_pss(procs, budget):
     for key in shares.keys() - procs.keys():
         del shares[key]
     end = time.monotonic() + budget
-    due = [k for k, p in procs.items() if p.rss > 20 * 2**20 and stale(k)[0] > .2]
+    # One read cannot be cut short and takes about 50 ms per GB, so a live view
+    # leaves huge processes at RSS, which for them is close to PSS.
+    most = 8 * 2**30 if budget < 1 else float('inf')
+    due = [k for k, p in procs.items()
+           if 20 * 2**20 < p.rss < most and p.cwd != '/(other users)' and stale(k)[0] > .2]
     for key in sorted(due, key=stale, reverse=True):
         if time.monotonic() > end:
             break
@@ -368,10 +406,10 @@ def main():
     def enter():
         if keys:
             tty.setcbreak(sys.stdin)
-        print('\033[?1049h\033[?25l', end='', flush=True)  # own screen, no cursor
+        write('\033[?1049h\033[?25l')  # own screen, no cursor
 
     def leave():
-        print('\033[?25h\033[?1049l', end='', flush=True)
+        write('\033[?25h\033[?1049l')
         if keys:
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
 
@@ -381,6 +419,7 @@ def main():
         os.kill(os.getpid(), signal.SIGTSTP)  # stops here until resumed
         signal.signal(signal.SIGTSTP, suspend)
         enter()
+        write(screen)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda n, _: sys.exit(128 + n))
@@ -392,14 +431,29 @@ def main():
         leave()
 
 
+screen = ''  # what the live view shows now
+
+
+def write(text):
+    # Not print(), which fails if a signal handler runs while it is writing.
+    data = text.encode(errors='replace')
+    while data:
+        data = data[os.write(sys.stdout.fileno(), data):]
+
+
 def read_key(secs):
     """The next key pressed within `secs` that does something, or None."""
     end = time.monotonic() + secs
     while (left := end - time.monotonic()) > 0:
         if select.select([sys.stdin], [], [], left)[0]:
-            key = os.read(sys.stdin.fileno(), 1).decode(errors='replace').lower()
-            if key in ('q', 'm', 'p', ''):
-                return key or 'q'  # '' is end of input
+            typed = os.read(sys.stdin.fileno(), 32).decode(errors='replace')
+            if not typed:
+                return 'q'  # end of input
+            # Arrow and function keys send letters after an escape.
+            if not typed.startswith('\033'):
+                for key in typed.lower():
+                    if key in ('q', 'm', 'p'):
+                        return key
     return None
 
 
@@ -412,7 +466,8 @@ def watch(opts, live, wait):
     budget = .3 if live else 60
     since, then = now_ticks(), time.monotonic()
     old = sample()
-    delay, frame = 1, None
+    delay, period, frame, owed = 1, 1, None, []
+    global screen
     while True:
         key = wait(delay)
         if key == 'q':
@@ -424,7 +479,7 @@ def watch(opts, live, wait):
         else:
             next_since, now = now_ticks(), time.monotonic()
             new = sample()
-            used = cpu_ticks(old, new, since)
+            used, owed = cpu_ticks(old, new, since, owed)
             if not MAC:
                 new = use_pss(new, budget)
             frame = new, used, now - then
@@ -438,7 +493,8 @@ def watch(opts, live, wait):
             print('\n'.join(lines))
             return
         # Overwrite in place, clearing what is left of each line, so nothing flickers.
-        print('\033[H' + '\033[K\n'.join(lines) + '\033[K\033[J', end='', flush=True)
+        screen = '\033[H' + '\033[K\n'.join(lines) + '\033[K\033[J'
+        write(screen)
 
 
 if __name__ == '__main__':
