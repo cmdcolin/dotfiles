@@ -4,7 +4,7 @@
 hh        one row per project, with its busiest command
 hh -p     one row per process
 hh -m     sort by memory (works with -p)
-hh -1     print once and exit
+hh -1     print once and exit; every row when piped, else what fits the screen
 
 Press q to quit, m to switch the sort, p to switch rows. The bars compare rows: the biggest one listed is full width.
 A worktree shows as repo:worktree, a Claude session's scratch dir as scratch:id.
@@ -15,12 +15,18 @@ behind by a removed worktree. They are listed even when idle; hh -p has their pi
 On Linux, memory is PSS, which splits shared pages among the processes sharing
 them. Reading it is slow, so the live view fills it in over the first few
 refreshes. CPU includes children that have exited, counted on their parent.
-On Linux, (other users) is everything run by someone else, including the system.
-Its memory leaves out shared pages, which cannot be split without permission.
+On Linux, someone else's processes are one row, @name, and (other users) is the
+system's accounts. Their memory leaves out shared pages, which cannot be split
+without permission.
+
+The top line also shows, on Linux, how much of the last 10 seconds something was
+held up waiting for the disk or for memory. SWAP appears when a row has 100M or
+more swapped out, which MEM does not include; on a Mac only the total is known.
 """
 
 import argparse
 import os
+import pwd
 import re
 import select
 import shutil
@@ -30,6 +36,7 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 from functools import cache
 from typing import NamedTuple
 
@@ -37,6 +44,7 @@ MAC = sys.platform == 'darwin'
 HOME = os.path.expanduser('~')
 TICKS = os.sysconf('SC_CLK_TCK')
 PAGE = os.sysconf('SC_PAGE_SIZE')
+BIG_SWAP = 100 * 2**20  # less is not worth showing
 COLOR = sys.stdout.isatty() and not os.environ.get('NO_COLOR')
 # The terminal's own palette, so the colors follow its theme.
 DIM, BOLD, RED, GREEN, YELLOW, MAGENTA, CYAN = '2', '1', '1;31', '32', '33', '35', '36'
@@ -56,11 +64,41 @@ def bar(share, cells=6):
     return ('█' * full + ' ▏▎▍▌▋▊▉'[part]).strip().ljust(cells)
 
 
-def paint_name(name, idle):
+def name_pieces(name, idle):
     if idle or name.startswith(('~', '(', 'scratch:')):
-        return paint(name, DIM)
+        return [(name, DIM)]
     repo, colon, tree = name.partition(':')
-    return paint(repo, CYAN) + paint(colon, DIM) + paint(tree, MAGENTA)
+    return [(repo, CYAN), (colon, DIM), (tree, MAGENTA)]
+
+
+def cells(text):
+    """Columns the text takes up on screen, where CJK and emoji take two."""
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.category(c) in ('Mn', 'Me', 'Cf') else
+               2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+
+def cut(text, width):
+    if text.isascii():
+        return text[:max(0, width)]
+    used = 0
+    for i, c in enumerate(text):
+        used += cells(c)
+        if used > width:
+            return text[:i]
+    return text
+
+
+def line(pieces, width):
+    """Join (text, color) pieces into one line no wider than the screen."""
+    out = []
+    for text, code in pieces:
+        # Cut before painting, since escape codes have a length but no width.
+        text = cut(re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', text), width)
+        width -= cells(text)
+        out.append(paint(text, code) if text else '')
+    return ''.join(out)
 
 
 @cache
@@ -80,8 +118,10 @@ def locate(cwd):
         if os.path.exists(f'{d}/.git'):
             return os.path.basename(d), d
         d = os.path.dirname(d)
-    if m := re.match(re.escape(HOME) + r'/snap/([^/]+)', cwd):
+    if m := re.match(rf'(?:{re.escape(HOME)}|/var)?/snap/([^/]+)', cwd):
         return m[1], ''  # the folder below is a revision number
+    if re.search(r'/Rtmp\w{6}(/|$)', cwd):
+        return '(Rtmp)', ''  # an R session's temp folder
     name = os.path.basename(cwd) or '/'
     if cwd.startswith('/tmp/') and re.fullmatch(r'tmp[\w.-]{6,}', name):
         return '(tmp)', ''
@@ -93,8 +133,10 @@ def is_gone(cwd):
 
 
 def shorten(name, w):
-    if len(name) <= w:
+    if cells(name) <= w:
         return name
+    if cells(name) != len(name):
+        return cut(name, w - 1) + '…'
     # Cut the repo, not the worktree, which is what tells two rows apart.
     repo, colon, tree = name.partition(':')
     keep = w - len(colon + tree) - 1
@@ -109,8 +151,10 @@ def read(path):
 def command(args, comm):
     if not args[0]:
         return comm
+    # Some programs replace their arguments with one string: "ssh: host [mux]".
+    args = args[0].split(' ') + args[1:]
     # A script says more than its interpreter's flags or the folders above it.
-    prog = os.path.basename(args[0].split(' ')[0])
+    prog = os.path.basename(args[0])
     if re.fullmatch(r'(node|nodejs|python|ruby|perl|bash|zsh|sh|dash)[\d.]*', prog):
         for i, a in enumerate(args[1:], 1):
             if re.fullmatch(r'-[a-z]*c', a):
@@ -128,26 +172,41 @@ class Proc(NamedTuple):
     reaped: int = 0  # CPU used by children that have exited
     parent: str = ''
     started: float = 0  # ticks since boot
+    swap: int = 0
+    mine: bool = True
+
+
+@cache
+def account(uid):
+    """The row for someone else's processes: their own for a person, one for the rest."""
+    try:
+        who = pwd.getpwuid(uid)
+    except KeyError:
+        return '(other users)'
+    person = uid >= 1000 and uid != 65534 and not who.pw_shell.endswith(('/nologin', '/false'))
+    return f'@{who.pw_name}' if person else '(other users)'
 
 
 def sample_linux():
     procs, zombies = {}, []
-    uid = str(os.getuid())
+    uid = os.getuid()
     for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
             stat = read(f'/proc/{pid}/stat')
             comm = stat[stat.index('(') + 1:stat.rindex(')')]
             f = stat[stat.rindex(')') + 2:].split()
-            rss, cwd = int(f[21]) * PAGE, None
+            rss, cwd, mine = int(f[21]) * PAGE, None, True
+            status = read(f'/proc/{pid}/status')
+            swap = re.search(r'^VmSwap:\s+(\d+)', status, re.M)
             try:
                 cwd = os.readlink(f'/proc/{pid}/cwd')
             except PermissionError:
-                status = read(f'/proc/{pid}/status')
+                owner = int(re.search(r'^Uid:\s+(\d+)', status, re.M)[1])
                 # Some of your own processes hide their folder too.
-                if re.search(r'^Uid:\s+(\d+)', status, re.M)[1] == uid:
+                if owner == uid:
                     cwd = '/(private)'
                 else:
-                    cwd = '/(other users)'
+                    cwd, mine = f'/{account(owner)}', False
                     # Summed RSS would count what they share once per process.
                     anon = re.search(r'^RssAnon:\s+(\d+)', status, re.M)
                     rss = int(anon[1]) * 1024 if anon else 0
@@ -158,7 +217,8 @@ def sample_linux():
             # Start time tells a reused pid from the process that had it before.
             key = pid, f[19]
             procs[key] = Proc(int(f[11]) + int(f[12]), rss, cwd, command(args, comm),
-                              int(f[13]) + int(f[14]), f[1], int(f[19]))
+                              int(f[13]) + int(f[14]), f[1], int(f[19]),
+                              int(swap[1]) * 1024 if swap else 0, mine)
             # A zombie has no folder, but dropping it would lose track of its CPU.
             if cwd is None:
                 zombies.append(key)
@@ -230,7 +290,7 @@ def use_pss(procs, budget):
     # leaves huge processes at RSS, which for them is close to PSS.
     most = 8 * 2**30 if budget < 1 else float('inf')
     due = [k for k, p in procs.items()
-           if 20 * 2**20 < p.rss < most and p.cwd != '/(other users)' and stale(k)[0] > .2]
+           if 20 * 2**20 < p.rss < most and p.mine and stale(k)[0] > .2]
     for key in sorted(due, key=stale, reverse=True):
         if time.monotonic() > end:
             break
@@ -311,11 +371,23 @@ def sample_mac():
 sample = sample_mac if MAC else sample_linux
 
 
-def available():
+def memory():
+    """Bytes available, and bytes swapped out."""
     if MAC:
-        percent, total = run('/usr/sbin/sysctl', '-n', 'kern.memorystatus_level', 'hw.memsize').split()
-        return int(total) * int(percent) // 100
-    return int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]) * 1024
+        level, total, swap = run('/usr/sbin/sysctl', '-n', 'kern.memorystatus_level', 'hw.memsize',
+                                 'vm.swapusage').split('\n')[:3]
+        used = re.search(r'used = ([\d.]+)M', swap)
+        return int(total) * int(level) // 100, int(float(used[1]) * 2**20) if used else 0
+    info = {k: int(v) * 1024 for k, v in re.findall(r'^(\w+):\s+(\d+)', read('/proc/meminfo'), re.M)}
+    return info['MemAvailable'], info['SwapTotal'] - info['SwapFree']
+
+
+def pressure(what):
+    """Percent of the last 10 seconds in which something waited for this."""
+    try:
+        return float(re.search(r'some avg10=([\d.]+)', read(f'/proc/pressure/{what}'))[1])
+    except (OSError, TypeError):
+        return 0  # a Mac, or a kernel without it
 
 
 def size(n):
@@ -331,10 +403,11 @@ def rows(new, used, secs, per_process):
         if name == '(sandbox)':
             name = f'({p.cmd.split(" ")[0]})'  # one row per browser
         group = key if per_process else (name, path, gone)
-        r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'top': (-1, 0), 'cmd': '',
+        r = out.setdefault(group, {'cpu': 0, 'rss': 0, 'swap': 0, 'top': (-1, 0), 'cmd': '',
                                    'name': name, 'path': path, 'gone': gone, 'pid': key[0]})
         r['cpu'] += cpu
         r['rss'] += p.rss
+        r['swap'] += p.swap
         if (cpu, p.rss) > r['top']:
             r['top'], r['cmd'] = (cpu, p.rss), p.cmd
     paths = {}
@@ -350,44 +423,58 @@ def total_memory():
     return os.sysconf('SC_PHYS_PAGES') * PAGE
 
 
+def header():
+    avail, swapped = memory()
+    load, cores, total = os.getloadavg()[0], os.cpu_count(), total_memory()
+    pieces = [('load ', DIM), (f'{load:.0f}', RED if load > 2 * cores else YELLOW if load > cores else GREEN),
+              (f' on {cores} cores, ', DIM),
+              (size(avail), RED if avail < total / 10 else YELLOW if avail < total / 5 else GREEN),
+              (' memory free', DIM)]
+    if swapped >= BIG_SWAP:
+        pieces += [(', ', DIM), (size(swapped), ''), (' swapped', DIM)]
+    for what, name, warm, hot in (('io', 'disk', 10, 40), ('memory', 'memory', 5, 20)):
+        if (waited := pressure(what)) >= 1:
+            pieces += [(f', {name} wait ', DIM), (f'{waited:.0f}%', heat(waited, 0, warm, hot))]
+    return pieces
+
+
 def render(data, opts):
     """The screen as a list of lines."""
-    width, height = shutil.get_terminal_size()
+    width, height = shutil.get_terminal_size((200, 24))
     data.sort(key=lambda r: (r['rss'], r['cpu']) if opts.memory else (r['cpu'], r['rss']), reverse=True)
-    fits = max(1, height - 4)
+    fits = max(1, height - 4) if sys.stdout.isatty() else len(data)
     # Leftovers are mostly idle, so they would fall off the end.
-    kept = [] if opts.processes else [r for r in data[fits:] if r['gone']][:fits // 2]
+    kept = [r for r in data[fits:] if r['gone']][:fits // 2]
     data = data[:fits - len(kept)] + kept
-    w = min(32, max([len(r['name']) + 5 * r['gone'] for r in data] + [7]))
-    avail = available()
+    w = min(32, max([cells(r['name']) + 5 * r['gone'] for r in data] + [7]))
     # At least one core, so an idle machine does not draw full bars.
     max_cpu = max([r['cpu'] for r in data] + [100])
     max_rss = max([r['rss'] for r in data] + [1])
-    load, cores = os.getloadavg()[0], os.cpu_count()
-    total = total_memory()
-    lines = [paint('load ', DIM) + paint(f'{load:.0f}', RED if load > 2 * cores else YELLOW if load > cores else GREEN)
-          + paint(f' on {cores} cores, ', DIM)
-          + paint(size(avail), RED if avail < total / 10 else YELLOW if avail < total / 5 else GREEN)
-          + paint(' memory free', DIM), '']
+    swap = any(r['swap'] >= BIG_SWAP for r in data)
+    swap_head = f'{"SWAP":>6}  ' if swap else ''
     pid_head = f'{"PID":>8}  ' if opts.processes else ''
-    head = f'{"CPU%":>5} {"":6} {"MEM":>6} {"":6}  {pid_head}{"PROJECT":<{w}}  '
-    lines.append(paint((head + 'COMMAND')[:width], BOLD))
+    head = f'{"CPU%":>5} {"":6} {"MEM":>6} {"":6}  {swap_head}{pid_head}{"PROJECT":<{w}}  COMMAND'
+    lines = [line(header(), width), '', line([(head, BOLD)], width)]
     for r in data:
-        # Cut to width before painting, since escape codes have a length but no width.
-        cmd = re.sub(r'[\x00-\x1f\x7f]', ' ', r['cmd'])[:max(0, width - len(head))]
-        prog, space, args = cmd.partition(' ')
+        prog, space, args = r['cmd'].partition(' ')
         idle = r['cpu'] < 5
         if r['gone']:
-            name = paint(f'{shorten(r["name"], w - 5) + " gone":<{w}}', RED)
+            name = shorten(r['name'], w - 5) + ' gone'
+            named = [(name, RED)]
         else:
-            name = paint_name(f'{shorten(r["name"], w):<{w}}', idle)
+            name = shorten(r['name'], w)
+            named = name_pieces(name, idle)
         cpu_heat = heat(r['cpu'], 5, 100, 300)
         mem_heat = heat(r['rss'], 200 * 2**20, 2**30, 4 * 2**30)
-        lines.append(' '.join([
-            paint(f'{r["cpu"]:5.0f}', cpu_heat), paint(bar(r['cpu'] / max_cpu), cpu_heat),
-            paint(f'{size(r["rss"]):>6}', mem_heat), paint(bar(r['rss'] / max_rss), mem_heat) + ' ',
-            (paint(f'{r["pid"]:>8}', DIM) + '  ' if opts.processes else '') + name + ' ',
-            paint(prog, DIM if idle else '') + paint(space + args, DIM)]))
+        row = [(f'{r["cpu"]:5.0f} {bar(r["cpu"] / max_cpu)} ', cpu_heat),
+               (f'{size(r["rss"]):>6} {bar(r["rss"] / max_rss)}  ', mem_heat)]
+        if swap:
+            shown = size(r['swap']) if r['swap'] >= BIG_SWAP else ''
+            row.append((f'{shown:>6}  ', heat(r['swap'], 0, 2**30, 4 * 2**30)))
+        if opts.processes:
+            row.append((f'{r["pid"]:>8}  ', DIM))
+        row += [*named, (' ' * (w - cells(name) + 2), ''), (prog, DIM if idle else ''), (space + args, DIM)]
+        lines.append(line(row, width))
     return lines
 
 
@@ -402,6 +489,7 @@ def main():
         return watch(opts, live, time.sleep)
     keys = sys.stdin.isatty()
     saved = termios.tcgetattr(sys.stdin) if keys else None
+    resized, resize = os.pipe()
 
     def enter():
         if keys:
@@ -424,9 +512,10 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda n, _: sys.exit(128 + n))
     signal.signal(signal.SIGTSTP, suspend)
+    signal.signal(signal.SIGWINCH, lambda *_: os.write(resize, b'.'))
     try:
         enter()
-        watch(opts, live, read_key if keys else time.sleep)
+        watch(opts, live, lambda secs: read_key(secs, keys, resized))
     finally:
         leave()
 
@@ -441,11 +530,15 @@ def write(text):
         data = data[os.write(sys.stdout.fileno(), data):]
 
 
-def read_key(secs):
-    """The next key pressed within `secs` that does something, or None."""
+def read_key(secs, keys, resized):
+    """The next key pressed within `secs` that does something, 'resize', or None."""
     end = time.monotonic() + secs
     while (left := end - time.monotonic()) > 0:
-        if select.select([sys.stdin], [], [], left)[0]:
+        ready = select.select([resized, sys.stdin] if keys else [resized], [], [], left)[0]
+        if resized in ready:
+            os.read(resized, 4096)
+            return 'resize'
+        if ready:
             typed = os.read(sys.stdin.fileno(), 32).decode(errors='replace')
             if not typed:
                 return 'q'  # end of input
@@ -490,7 +583,7 @@ def watch(opts, live, wait):
             continue
         lines = render(rows(*frame, opts.processes), opts)
         if not live:
-            print('\n'.join(lines))
+            write('\n'.join(lines) + '\n')
             return
         # Overwrite in place, clearing what is left of each line, so nothing flickers.
         screen = '\033[H' + '\033[K\n'.join(lines) + '\033[K\033[J'
@@ -500,5 +593,5 @@ def watch(opts, live, wait):
 if __name__ == '__main__':
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, BrokenPipeError):  # the latter from hh -1 | head
         pass
